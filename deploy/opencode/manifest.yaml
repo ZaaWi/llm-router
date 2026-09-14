@@ -1,0 +1,156 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: opencode
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: opencode-server
+  namespace: opencode
+type: Opaque
+stringData:
+  OPENCODE_SERVER_USERNAME: opencode
+  OPENCODE_SERVER_PASSWORD: change-me
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: opencode-data
+  namespace: opencode
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opencode
+  namespace: opencode
+  labels:
+    app: opencode
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: opencode
+  template:
+    metadata:
+      labels:
+        app: opencode
+    spec:
+      serviceAccountName: opencode-bot
+      automountServiceAccountToken: true
+      nodeSelector:
+        kubernetes.io/hostname: vaio-server
+      initContainers:
+        - name: trust-cluster-ca
+          image: ghcr.io/anomalyco/opencode:1.18.30
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c"]
+          args: ["cp /etc/ssl/certs/ca-certificates.crt /trusted-ca/ca-certificates.crt && cat /var/run/secrets/kubernetes.io/serviceaccount/ca.crt >> /trusted-ca/ca-certificates.crt"]
+          volumeMounts:
+            - name: trusted-ca
+              mountPath: /trusted-ca
+      containers:
+        - name: opencode
+          image: ghcr.io/anomalyco/opencode:1.18.30
+          imagePullPolicy: IfNotPresent
+          workingDir: /workspace
+          args:
+            - serve
+            - --hostname
+            - 0.0.0.0
+            - --port
+            - "4096"
+          env:
+            - name: OPENCODE_SERVER_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: opencode-server
+                  key: OPENCODE_SERVER_USERNAME
+            - name: OPENCODE_SERVER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: opencode-server
+                  key: OPENCODE_SERVER_PASSWORD
+            - name: OPENCODE_MODEL
+              value: "openai/qwen2.5-coder:1.5b"
+            - name: OPENAI_API_BASE
+              value: "http://ollama-qwen25-coder.llms.svc.cluster.local:11434/v1"
+            - name: OPENAI_API_KEY
+              value: "ollama"
+          ports:
+            - containerPort: 4096
+              name: http
+          readinessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 1000m
+              memory: 1Gi
+          volumeMounts:
+            - name: opencode-data
+              mountPath: /root
+            - name: opencode-workspace
+              mountPath: /workspace
+            - name: trusted-ca
+              mountPath: /etc/ssl/certs/ca-certificates.crt
+              subPath: ca-certificates.crt
+      volumes:
+        - name: opencode-data
+          persistentVolumeClaim:
+            claimName: opencode-data
+        - name: opencode-workspace
+          hostPath:
+            path: /home/vaio/opencode-workspace
+            type: Directory
+        - name: trusted-ca
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: opencode
+  namespace: opencode
+spec:
+  selector:
+    app: opencode
+  ports:
+    - port: 4096
+      targetPort: http
+  type: ClusterIP
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: opencode
+  namespace: opencode
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: opencode.pi
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: opencode
+                port:
+                  number: 4096

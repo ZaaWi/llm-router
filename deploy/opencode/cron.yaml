@@ -1,0 +1,74 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: iot-report
+  namespace: opencode
+spec:
+  schedule: "0 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        app: iot-report
+    spec:
+      backoffLimit: 2
+      template:
+        metadata:
+          labels:
+            app: iot-report
+        spec:
+          automountServiceAccountToken: true
+          serviceAccountName: opencode-bot
+          nodeSelector:
+            kubernetes.io/hostname: vaio-server
+          restartPolicy: Never
+          containers:
+            - name: report
+              image: ghcr.io/anomalyco/opencode:1.18.30
+              imagePullPolicy: IfNotPresent
+              env:
+                - name: OPENCODE_SERVER_USERNAME
+                  valueFrom:
+                    secretKeyRef:
+                      name: opencode-server
+                      key: OPENCODE_SERVER_USERNAME
+                - name: OPENCODE_SERVER_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: opencode-server
+                      key: OPENCODE_SERVER_PASSWORD
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  TOKEN=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)
+                  trap 'echo "==> Error or trap triggered. Sleeping Qwen2.5-Coder..."; wget -q -O - --header="Authorization: Bearer $TOKEN" --header="Content-Type: application/strategic-merge-patch+json" --post-data="{"spec":{"replicas":0}}" --method=PATCH --ca-certificate=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt https://kubernetes.default.svc/apis/apps/v1/namespaces/llms/deployments/ollama-qwen25-coder' EXIT
+
+                  echo "==> Waking up Qwen2.5-Coder..."
+                  wget -q -O - --header="Authorization: Bearer $TOKEN" --header="Content-Type: application/strategic-merge-patch+json" --post-data='{"spec":{"replicas":1}}' --method=PATCH --ca-certificate=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt https://kubernetes.default.svc/apis/apps/v1/namespaces/llms/deployments/ollama-qwen25-coder
+                  echo "==> Waiting for Qwen to be ready..."
+                  sleep 30
+
+                  for f in /etc/iot-report/[0-9][0-9]-*; do
+                    [ -f "$f" ] || continue
+                    echo "==> stage: $(basename "$f")"
+                    opencode run \
+                      --attach "http://opencode.opencode.svc.cluster.local:4096" \
+                      --dir /workspace \
+                      --auto \
+                      --format json \
+                      "$(cat "$f")" || echo "==> stage failed: $(basename "$f")"
+                  done
+                  echo "==> all stages done"
+                  echo "==> Sleeping Qwen2.5-Coder..."
+                  wget -q -O - --header="Authorization: Bearer $TOKEN" --header="Content-Type: application/strategic-merge-patch+json" --post-data='{"spec":{"replicas":0}}' --method=PATCH --ca-certificate=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt https://kubernetes.default.svc/apis/apps/v1/namespaces/llms/deployments/ollama-qwen25-coder
+              volumeMounts:
+                - name: prompts
+                  mountPath: /etc/iot-report
+                  readOnly: true
+          volumes:
+            - name: prompts
+              configMap:
+                name: iot-report-prompts
