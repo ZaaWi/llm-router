@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: goproxy
+  namespace: gateway
+  labels:
+    app: goproxy
+spec:
+  selector:
+    app: goproxy
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

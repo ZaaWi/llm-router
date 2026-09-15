@@ -1,0 +1,30 @@
+# Declarative gateway policy. Git is the source of truth; runtime admin changes
+# and database-backed model configuration are intentionally disabled.
+
+model_list:
+  - model_name: local-private
+    litellm_params:
+      model: ollama/qwen2.5-coder:1.5b
+      api_base: http://ollama.llms.svc.cluster.local:11434
+      timeout: 300
+      stream_timeout: 300
+  - model_name: local-fast
+    litellm_params:
+      model: ollama/qwen2.5-coder:1.5b
+      api_base: http://ollama.llms.svc.cluster.local:11434
+      timeout: 300
+      stream_timeout: 300
+
+litellm_settings:
+  drop_params: true
+  set_verbose: false
+
+router_settings:
+  routing_strategy: simple-shuffle
+  num_retries: 0
+  request_timeout: 300
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  disable_spend_logs: true
+  disable_master_key_return: true
