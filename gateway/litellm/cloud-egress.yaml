@@ -1,0 +1,77 @@
+# Cloud lane gate (#23, see llm/docs/CLOUD-ENABLEMENT.md).
+#
+# This overlay is NOT part of the base kustomization: the base policy stays
+# local-only (DNS + canonical Ollama) so a routine base apply cannot open
+# egress. Applying this file replaces the `litellm-egress` policy with one
+# that additionally permits HTTPS (443/TCP) to public provider addresses,
+# excluding private and cluster CIDRs. Rolling it back is a base `kubectl
+# apply -f 05-networkpolicy.yaml`.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: litellm-egress
+  namespace: gateway
+spec:
+  podSelector:
+    matchLabels:
+      app: litellm
+  policyTypes:
+    - Egress
+    - Ingress
+  ingress:
+    - from:
+        - podSelector: {}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: integrations
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: opencode
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: iot
+  egress:
+    # Cluster DNS.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: TCP
+          port: 53
+        - protocol: UDP
+          port: 53
+    # Canonical local Ollama privacy lane.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: llms
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ollama
+      ports:
+        - protocol: TCP
+          port: 11434
+    # Public provider HTTPS only: OpenRouter, NVIDIA NIM. Excludes RFC1918
+    # and cluster CIDRs. No other destinations are reachable.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443
+    # Isolated LiteLLM database on the shared PostgreSQL service.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: database
+          podSelector:
+            matchLabels:
+              app: postgres
+      ports:
+        - protocol: TCP
+          port: 5432

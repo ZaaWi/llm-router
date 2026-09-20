@@ -4,6 +4,7 @@ metadata:
   name: gateway
   labels:
     app.kubernetes.io/part-of: hybrid-llm-platform
+    homelab/database-access: 'true'
     pod-security.kubernetes.io/enforce: baseline
     pod-security.kubernetes.io/audit: restricted
     pod-security.kubernetes.io/warn: restricted

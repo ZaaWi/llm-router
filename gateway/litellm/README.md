@@ -1,29 +1,51 @@
 # LiteLLM hybrid gateway
 
-LiteLLM is the supported OpenAI-compatible endpoint for the lab. Configuration
-is declarative in `config.yaml`; Git, not the LiteLLM admin API or PostgreSQL,
-is the source of truth.
+LiteLLM is the supported OpenAI-compatible endpoint for the lab.
+
+Configuration has two layers, following
+`../../docs/GOVERNANCE-POLICY-2026-09-16.md`:
+
+1. **Git bootstrap** (`config.yaml`): the reviewed, versioned starting point.
+   It seeds two local-only aliases and intentionally contains no cloud models.
+2. **Runtime store**: LabOps keeps desired aliases and budgets in
+   `gateway_config` (`appdb`) with an `audit_log` row per change. LabOps renders
+   the bootstrap plus those overrides into `litellm-config`. Alias changes use
+   a controlled gateway rollout; a no-op reconcile does not restart it.
+3. **LiteLLM database**: LiteLLM owns the separate logical `litellm` database
+   on the existing shared PostgreSQL server/PVC. Prisma migrations and reusable
+   provider credentials are isolated from `appdb` and `pi_mix`; those databases
+   are not moved or modified. OpenRouter rotations update the reusable
+   `openrouter-labops` credential live, without a Deployment rollout.
+
+A routine Git apply restores the bootstrap, never a cloud lane the operator
+disabled.
 
 ## Milestone 1: local only
 
-The initial deployment exposes two aliases backed by the same installed local
-model:
+The aliases are backed by the same installed local model:
 
 - `local-private`
 - `local-fast`
 
 The NetworkPolicy permits only DNS and `ollama.llms:11434` egress. It has no
 Internet access, so these aliases cannot silently reach a cloud provider.
+`local-private` must never gain a cloud route or fallback.
 
-## Runtime secret
+## Runtime secrets and database
 
-The `litellm-keys` Secret is deliberately excluded from Kustomize. Initially it
-contains only generated `LITELLM_MASTER_KEY` and `LITELLM_SALT_KEY` values.
-Provider keys are added later through a sealed-secret workflow when cloud lanes
-are enabled.
+- `litellm-keys` (in `gateway`): `LITELLM_MASTER_KEY`, `LITELLM_SALT_KEY`, and
+  recovery copies of optional provider keys (`OPENROUTER_API_KEY`,
+  `NVIDIA_NIM_API_KEY`). Excluded from Kustomize; never committed.
+- `litellm-db-credentials` (in `gateway`): the write-only `DATABASE_URL` for the
+  non-superuser `litellm` role and database. Create it once with
+  `scripts/bootstrap-litellm-db.sh` from the K3s server.
 
-Never commit the live Secret or print its values. Keep `LITELLM_SALT_KEY` stable
-once encrypted provider configuration is stored.
+LabOps uses the least-privilege `gateway` role on `appdb` for desired state and
+audit. LiteLLM uses its own non-superuser role/database for Prisma-owned data.
+They share one PostgreSQL instance and disk, not a schema or role.
+
+Never commit the live Secrets or print their values. Keep `LITELLM_SALT_KEY`
+stable once encrypted provider configuration is stored.
 
 ## Apply and verify
 
@@ -35,18 +57,23 @@ kubectl rollout status -n gateway deployment/litellm
 ```
 
 Verify `/health/readiness`, authenticated `/v1/models`, and a small completion
-through `local-private` before adding any cloud provider.
+through `local-private`. Bot behavior (model readiness/wake) is managed by the
+lifecycle controller, not the gateway.
 
 ## Cloud milestone
 
-Cloud support is a separate reviewed change. It must include:
+Cloud support is enabled by applying `cloud-egress.yaml` after review. It must
+include:
 
 - sealed OpenRouter/NVIDIA credentials;
 - explicit model aliases rather than mutable provider defaults where practical;
 - Internet egress without access to private or cluster address ranges;
 - per-client authentication and budgets;
 - a documented privacy/ZDR policy;
-- tested fallback behavior that never moves `local-private` traffic to cloud.
+- tested fallback behavior that never moves `local-private` traffic to cloud,
+  and where fallback is *off by default* (activated per alias, class B/C only).
 
-The old database/seed experiment remains in the repository for reference but is
-not part of the Kustomization.
+Cloud models are added deliberately through LabOps when a class B/C key is
+present. OpenRouter keys are validated with its metadata endpoint before hot
+activation; the validation does not make a model-inference request. The Git
+bootstrap remains local-only.

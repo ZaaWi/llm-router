@@ -3,10 +3,10 @@
 #   - Git bootstrap (this file): the reviewed, versioned starting point.
 #     Local-only aliases. A fresh apply with an empty runtime store must yield
 #     a working local-only gateway.
-#   - Runtime store: LabOps keeps desired aliases/budgets/keys in gateway_config
+#   - Runtime store: LabOps keeps desired aliases/budgets in gateway_config
 #     (appdb) and renders this config file (bootstrap + runtime overrides) into
-#     the litellm-config ConfigMap, then restarts the proxy. The rendered
-#     ConfigMap -- not LiteLLM's own database -- carries the runtime state.
+#     the litellm-config ConfigMap. Provider credentials are separate reusable
+#     LiteLLM records in its isolated database so rotations are hot.
 
 model_list:
   - model_name: local-private
@@ -33,5 +33,7 @@ router_settings:
 
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
+  store_model_in_db: true
+  allow_client_side_credentials: false
   disable_spend_logs: true
   disable_master_key_return: true

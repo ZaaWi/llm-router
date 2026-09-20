@@ -46,3 +46,14 @@ spec:
       ports:
         - protocol: TCP
           port: 11434
+    # Isolated LiteLLM database on the shared PostgreSQL service.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: database
+          podSelector:
+            matchLabels:
+              app: postgres
+      ports:
+        - protocol: TCP
+          port: 5432

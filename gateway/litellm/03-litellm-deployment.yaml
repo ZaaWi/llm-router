@@ -43,6 +43,11 @@ spec:
                 secretKeyRef:
                   name: litellm-keys
                   key: LITELLM_SALT_KEY
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: litellm-db-credentials
+                  key: DATABASE_URL
             - name: OPENROUTER_API_KEY
               valueFrom:
                 secretKeyRef:
@@ -86,7 +91,7 @@ spec:
               memory: 512Mi
             limits:
               cpu: 1000m
-              memory: 1Gi
+              memory: 2Gi
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
