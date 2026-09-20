@@ -1,5 +1,12 @@
-# Declarative gateway policy. Git is the source of truth; runtime admin changes
-# and database-backed model configuration are intentionally disabled.
+# Gateway policy. Two layers, per GOVERNANCE-POLICY-2026-09-16.md:
+#
+#   - Git bootstrap (this file): the reviewed, versioned starting point.
+#     Local-only aliases. A fresh apply with an empty runtime store must yield
+#     a working local-only gateway.
+#   - Runtime store: LabOps keeps desired aliases/budgets/keys in gateway_config
+#     (appdb) and renders this config file (bootstrap + runtime overrides) into
+#     the litellm-config ConfigMap, then restarts the proxy. The rendered
+#     ConfigMap -- not LiteLLM's own database -- carries the runtime state.
 
 model_list:
   - model_name: local-private
