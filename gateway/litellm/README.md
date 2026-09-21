@@ -33,7 +33,8 @@ Internet access, so these aliases cannot silently reach a cloud provider.
 
 ## Runtime secrets and database
 
-- `litellm-keys` (in `gateway`): `LITELLM_MASTER_KEY`, `LITELLM_SALT_KEY`, and
+- `litellm-keys` (in `gateway`): `LITELLM_MASTER_KEY`, `LITELLM_SALT_KEY`, the
+  dedicated LiteLLM virtual key `SIGNAL_BOT_API_KEY`, and
   recovery copies of optional provider keys (`OPENROUTER_API_KEY`,
   `NVIDIA_NIM_API_KEY`). Excluded from Kustomize; never committed.
 - `litellm-db-credentials` (in `gateway`): the write-only `DATABASE_URL` for the
@@ -46,6 +47,19 @@ They share one PostgreSQL instance and disk, not a schema or role.
 
 Never commit the live Secrets or print their values. Keep `LITELLM_SALT_KEY`
 stable once encrypted provider configuration is stored.
+
+Provision the Signal bot's dedicated virtual key once from the K3s server:
+
+```bash
+sudo ../../scripts/bootstrap-signal-gateway-key.sh
+```
+
+The script is idempotent: after initial generation it reconciles the existing
+recovery key into `integrations/signal-bot-runtime` and verifies authentication
+without making an inference request. The key can call every configured gateway
+alias so changing the Signal model in LabOps does not require key rotation, but
+its route allowlist permits only chat completion and model discovery. The bot
+hot-reads the runtime Secret.
 
 ## Apply and verify
 
