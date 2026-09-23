@@ -15,7 +15,9 @@ Configuration has two layers, following
    on the existing shared PostgreSQL server/PVC. Prisma migrations and reusable
    provider credentials are isolated from `appdb` and `pi_mix`; those databases
    are not moved or modified. OpenRouter rotations update the reusable
-   `openrouter-labops` credential live, without a Deployment rollout.
+   `openrouter-labops` credential live, without a Deployment rollout. The
+   gateway ingress policy permits this management path only from pods bearing
+   the LabOps workload label in the `labops` namespace, on TCP port 4000.
 
 A routine Git apply restores the bootstrap, never a cloud lane the operator
 disabled.

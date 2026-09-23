@@ -24,6 +24,18 @@ spec:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: iot
+    # LabOps owns audited provider-credential hot activation. Require both the
+    # namespace and workload label, and expose only the LiteLLM API port.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: labops
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: labops
+      ports:
+        - protocol: TCP
+          port: 4000
   egress:
     # Cluster DNS.
     - to:
