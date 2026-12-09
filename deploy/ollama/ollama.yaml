@@ -4,9 +4,10 @@ metadata:
   name: ollama
   namespace: llms
   labels:
+    app.kubernetes.io/managed-by: argocd
     app.kubernetes.io/name: ollama
     app.kubernetes.io/component: local-inference
-    app.kubernetes.io/part-of: hybrid-llm-platform
+    app.kubernetes.io/part-of: llm-router
 spec:
   replicas: 1
   revisionHistoryLimit: 2
@@ -20,7 +21,8 @@ spec:
       labels:
         app.kubernetes.io/name: ollama
         app.kubernetes.io/component: local-inference
-        app.kubernetes.io/part-of: hybrid-llm-platform
+        app.kubernetes.io/part-of: llm-router
+        app.kubernetes.io/managed-by: argocd
     spec:
       automountServiceAccountToken: false
       nodeSelector:
@@ -94,9 +96,10 @@ metadata:
   name: ollama
   namespace: llms
   labels:
+    app.kubernetes.io/managed-by: argocd
     app.kubernetes.io/name: ollama
     app.kubernetes.io/component: local-inference
-    app.kubernetes.io/part-of: hybrid-llm-platform
+    app.kubernetes.io/part-of: llm-router
 spec:
   selector:
     app.kubernetes.io/name: ollama

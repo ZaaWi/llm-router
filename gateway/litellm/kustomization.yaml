@@ -12,3 +12,6 @@ configMapGenerator:
       - config.yaml
 generatorOptions:
   disableNameSuffixHash: true
+  labels:
+    app.kubernetes.io/part-of: llm-router
+    app.kubernetes.io/managed-by: argocd

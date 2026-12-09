@@ -1,0 +1,14 @@
+# Credential contract. Provision through the private homelab-secrets repository.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: opencode-config
+  namespace: opencode
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+  labels:
+    app.kubernetes.io/part-of: llm-router
+    app.kubernetes.io/managed-by: argocd
+type: Opaque
+stringData:
+  opencode.json: <REPLACE_WITH_PRIVATE_VALUE>

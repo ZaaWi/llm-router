@@ -79,15 +79,10 @@ edit:  persist=false  ->  Redis SET (live) -> bump version      (volatile, lost 
 - `persist=false` config edits are deliberately fast and ephemeral — use
   `persist=true` for anything you want after a Redis restart.
 
-## Apply order (when ready)
+## GitOps
 
-1. Seal the API keys + `DATABASE_URL` (see `litellm/README.md`).
-2. One-time Postgres migration: apply `database/gateway-config-schema.yaml`'s
-   `schema.sql` to `appdb` (for the goproxy durable leg; LiteLLM creates its own
-   `LiteLLM_*` tables automatically).
-3. `kubectl apply -k litellm/`  (namespace, secret refs, deploy, svc, policy)
-   then run the model-seed Job (`06-model-seed-job.yaml`) to populate the catalog.
-4. Smoke test through the service (curl from a pod).
-5. Same for `goproxy/` (`deployment.yaml`, `service.yaml`, `networkpolicy.yaml`).
-
-No changes to existing namespaces/workloads (labels on the *new* namespace only).
+The `llm-router` Argo CD Application renders the LiteLLM bootstrap, scoped
+LabOps RBAC, OpenCode, Ollama, and the paused Go proxy. The private
+`homelab-secrets` Application supplies gateway and OpenCode credentials.
+Backops owns the schema ConfigMap for `appdb.gateway_config` and
+`appdb.audit_log`. LiteLLM uses the existing `litellm` database.

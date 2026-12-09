@@ -3,7 +3,8 @@ kind: Namespace
 metadata:
   name: gateway
   labels:
-    app.kubernetes.io/part-of: hybrid-llm-platform
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/part-of: llm-router
     homelab/database-access: 'true'
     pod-security.kubernetes.io/enforce: baseline
     pod-security.kubernetes.io/audit: restricted

@@ -4,6 +4,8 @@ metadata:
   name: litellm
   namespace: gateway
   labels:
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/part-of: llm-router
     app: litellm
 spec:
   selector:

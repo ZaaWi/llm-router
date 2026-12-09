@@ -1,0 +1,45 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: labops-workload-read
+  namespace: gateway
+  labels:
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/part-of: llm-router
+    app.kubernetes.io/name: labops
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "patch"]
+  - apiGroups: ["apps"]
+    resources: ["statefulsets"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods", "services", "events"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["litellm-config"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["litellm-keys"]
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: labops-workload-read
+  namespace: gateway
+  labels:
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/part-of: llm-router
+    app.kubernetes.io/name: labops
+subjects:
+  - kind: ServiceAccount
+    name: labops
+    namespace: labops
+roleRef:
+  kind: Role
+  name: labops-workload-read
+  apiGroup: rbac.authorization.k8s.io

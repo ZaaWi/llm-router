@@ -1,6 +1,9 @@
 apiVersion: batch/v1
 kind: CronJob
 metadata:
+  labels:
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/part-of: llm-router
   name: iot-report
   namespace: opencode
 spec:
@@ -19,6 +22,8 @@ spec:
         metadata:
           labels:
             app: iot-report
+            app.kubernetes.io/part-of: llm-router
+            app.kubernetes.io/managed-by: argocd
         spec:
           automountServiceAccountToken: true
           serviceAccountName: opencode-bot

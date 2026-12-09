@@ -1,21 +1,17 @@
 apiVersion: v1
 kind: Namespace
 metadata:
+  labels:
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/part-of: llm-router
   name: opencode
----
-apiVersion: v1
-kind: Secret
-metadata:
-  name: opencode-server
-  namespace: opencode
-type: Opaque
-stringData:
-  OPENCODE_SERVER_USERNAME: opencode
-  OPENCODE_SERVER_PASSWORD: change-me
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
+  labels:
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/part-of: llm-router
   name: opencode-data
   namespace: opencode
 spec:
@@ -32,6 +28,8 @@ metadata:
   name: opencode
   namespace: opencode
   labels:
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/part-of: llm-router
     app: opencode
 spec:
   replicas: 1
@@ -42,6 +40,8 @@ spec:
     metadata:
       labels:
         app: opencode
+        app.kubernetes.io/part-of: llm-router
+        app.kubernetes.io/managed-by: argocd
     spec:
       serviceAccountName: opencode-bot
       automountServiceAccountToken: true
@@ -128,6 +128,9 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
+  labels:
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/part-of: llm-router
   name: opencode
   namespace: opencode
 spec:
@@ -141,6 +144,9 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
+  labels:
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/part-of: llm-router
   name: opencode
   namespace: opencode
 spec:

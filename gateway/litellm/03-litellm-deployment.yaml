@@ -4,6 +4,8 @@ metadata:
   name: litellm
   namespace: gateway
   labels:
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/part-of: llm-router
     app: litellm
 spec:
   replicas: 1
@@ -15,6 +17,8 @@ spec:
     metadata:
       labels:
         app: litellm
+        app.kubernetes.io/part-of: llm-router
+        app.kubernetes.io/managed-by: argocd
     spec:
       automountServiceAccountToken: false
       nodeSelector:

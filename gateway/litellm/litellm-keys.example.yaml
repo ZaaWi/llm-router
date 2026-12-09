@@ -1,0 +1,19 @@
+# Credential contract. Provision through the private homelab-secrets repository.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: litellm-keys
+  namespace: gateway
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+  labels:
+    app.kubernetes.io/part-of: llm-router
+    app.kubernetes.io/managed-by: argocd
+type: Opaque
+stringData:
+  LITELLM_MASTER_KEY: <REPLACE_WITH_PRIVATE_VALUE>
+  LITELLM_SALT_KEY: <REPLACE_WITH_PRIVATE_VALUE>
+  OPENROUTER_API_KEY: <REPLACE_WITH_PRIVATE_VALUE>
+  SIGNAL_BOT_API_KEY: <REPLACE_WITH_PRIVATE_VALUE>
+  # Optional provider credential.
+  NVIDIA_NIM_API_KEY: <REPLACE_WITH_PRIVATE_VALUE>
