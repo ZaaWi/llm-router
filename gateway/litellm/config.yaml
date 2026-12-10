@@ -12,13 +12,13 @@ model_list:
   - model_name: local-private
     litellm_params:
       model: ollama/qwen2.5-coder:1.5b
-      api_base: http://ollama.llms.svc.cluster.local:11434
+      api_base: os.environ/OLLAMA_API_BASE
       timeout: 300
       stream_timeout: 300
   - model_name: local-fast
     litellm_params:
       model: ollama/qwen2.5-coder:1.5b
-      api_base: http://ollama.llms.svc.cluster.local:11434
+      api_base: os.environ/OLLAMA_API_BASE
       timeout: 300
       stream_timeout: 300
 

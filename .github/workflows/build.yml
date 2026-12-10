@@ -1,0 +1,32 @@
+name: Validate LLM Router
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+          cache: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install validation tools
+        run: |
+          go install sigs.k8s.io/kustomize/kustomize/v5@v5.7.1
+          python -m pip install yamllint==1.37.1
+      - name: Lint YAML
+        run: |
+          yamllint -c .yamllint.yml .
+      - name: Render Kubernetes manifests
+        run: |
+          "$(go env GOPATH)/bin/kustomize" build gateway/litellm
+          "$(go env GOPATH)/bin/kustomize" build deploy/ollama

@@ -12,10 +12,12 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 kube="k3s kubectl"
+gateway_namespace="${GATEWAY_NAMESPACE:-gateway}"
+integrations_namespace="${INTEGRATIONS_NAMESPACE:-integrations}"
 gateway_secret="litellm-keys"
 signal_secret="signal-bot-runtime"
 
-gateway_key=$($kube -n gateway get secret "$gateway_secret" \
+gateway_key=$($kube -n "$gateway_namespace" get secret "$gateway_secret" \
   -o jsonpath='{.data.SIGNAL_BOT_API_KEY}' 2>/dev/null || true)
 
 if [ -n "$gateway_key" ]; then
@@ -24,7 +26,7 @@ if [ -n "$gateway_key" ]; then
 else
   # The LiteLLM container already has its master key. Generate a restricted
   # client key through localhost so the master key never leaves that pod.
-  bot_key=$($kube -n gateway exec deployment/litellm -- python -c '
+  bot_key=$($kube -n "$gateway_namespace" exec deployment/litellm -- python -c '
 import json, os, urllib.request
 body = json.dumps({
     "key_alias": "signal-bot",
@@ -66,7 +68,7 @@ trap cleanup EXIT HUP INT TERM
 # upgrades keys made by an older version of the script and keeps model-alias
 # changes independent from credential rotation. Supplying the key on stdin
 # keeps it out of the command line and process listing.
-printf '%s' "$bot_key" | $kube -n gateway exec -i deployment/litellm -- python -c '
+printf '%s' "$bot_key" | $kube -n "$gateway_namespace" exec -i deployment/litellm -- python -c '
 import json, os, sys, urllib.request
 body = json.dumps({
     "key": sys.stdin.read(),
@@ -91,15 +93,15 @@ with urllib.request.urlopen(request, timeout=15):
 # gateway copy is the recovery/source value LabOps uses for future reconcile;
 # the integrations copy is hot-read by the running bot.
 printf '{"stringData":{"SIGNAL_BOT_API_KEY":"%s"}}' "$bot_key" >"$patch_file"
-$kube -n gateway patch secret "$gateway_secret" --type merge \
+$kube -n "$gateway_namespace" patch secret "$gateway_secret" --type merge \
   --patch-file "$patch_file" >/dev/null
 printf '{"stringData":{"gateway-api-key":"%s"}}' "$bot_key" >"$patch_file"
-$kube -n integrations patch secret "$signal_secret" --type merge \
+$kube -n "$integrations_namespace" patch secret "$signal_secret" --type merge \
   --patch-file "$patch_file" >/dev/null
 
 # Verify authentication with a metadata request; this is not inference and
 # consumes no model tokens/request allowance.
-printf '%s' "$bot_key" | $kube -n gateway exec -i deployment/litellm -- python -c '
+printf '%s' "$bot_key" | $kube -n "$gateway_namespace" exec -i deployment/litellm -- python -c '
 import json, sys, urllib.request
 key = sys.stdin.read()
 request = urllib.request.Request(

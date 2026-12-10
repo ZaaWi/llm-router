@@ -37,6 +37,8 @@ spec:
             - name: http
               containerPort: 4000
           env:
+            - name: OLLAMA_API_BASE
+              value: http://ollama.llms.svc.cluster.local:11434
             - name: LITELLM_MASTER_KEY
               valueFrom:
                 secretKeyRef:
