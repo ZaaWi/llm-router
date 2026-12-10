@@ -1,0 +1,166 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/part-of: llm-router
+  name: iot-report
+  namespace: llm-router
+spec:
+  schedule: "0 * * * *"
+  suspend: true
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels:
+        app: iot-report
+    spec:
+      backoffLimit: 2
+      template:
+        metadata:
+          labels:
+            app: iot-report
+            app.kubernetes.io/part-of: llm-router
+            app.kubernetes.io/managed-by: argocd
+        spec:
+          automountServiceAccountToken: true
+          serviceAccountName: opencode-bot
+          nodeSelector:
+            kubernetes.io/hostname: vaio-server
+          restartPolicy: Never
+          containers:
+            - name: report
+              image: ghcr.io/anomalyco/opencode:1.19.5
+              imagePullPolicy: IfNotPresent
+              env:
+                - name: IOT_API_URL
+                  value: http://api-server.pi-mix.svc.cluster.local:8080
+                - name: OPENCODE_URL
+                  value: http://opencode:4096
+                - name: LLMS_NAMESPACE
+                  value: llm-router
+                - name: OLLAMA_DEPLOYMENT
+                  value: ollama
+                - name: OPENCODE_SERVER_USERNAME
+                  valueFrom:
+                    secretKeyRef:
+                      name: opencode-server
+                      key: OPENCODE_SERVER_USERNAME
+                - name: OPENCODE_SERVER_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: opencode-server
+                      key: OPENCODE_SERVER_PASSWORD
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  set -eu
+                  TOKEN=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)
+                  deployment_url="https://kubernetes.default.svc/apis/apps/v1/namespaces/${LLMS_NAMESPACE}/deployments/${OLLAMA_DEPLOYMENT}"
+                  scale_ollama() {
+                    wget -q -O - --header="Authorization: Bearer $TOKEN" \
+                      --header="Content-Type: application/strategic-merge-patch+json" \
+                      --post-data="{\"spec\":{\"replicas\":$1}}" --method=PATCH \
+                      --ca-certificate=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt \
+                      "$deployment_url"
+                  }
+                  trap 'echo "==> Sleeping Qwen2.5-Coder..."; scale_ollama 0' EXIT
+
+                  echo "==> Waking up Qwen2.5-Coder..."
+                  scale_ollama 1
+                  echo "==> Waiting for Qwen to be ready..."
+                  sleep 30
+
+                  iot_upstream=$(printf '%s' "${IOT_API_URL%/}" | sed 's/[\\&|]/\\&/g')
+                  for f in /etc/iot-report/[0-9][0-9]-*; do
+                    [ -f "$f" ] || continue
+                    echo "==> stage: $(basename "$f")"
+                    prompt=$(sed 's|\${IOT_API_URL}|'"$iot_upstream"'|g' "$f")
+                    opencode run \
+                      --attach "$OPENCODE_URL" \
+                      --dir /workspace \
+                      --auto \
+                      --format json \
+                      "$prompt" || echo "==> stage failed: $(basename "$f")"
+                  done
+                  echo "==> all stages done"
+              volumeMounts:
+                - name: prompts
+                  mountPath: /etc/iot-report
+                  readOnly: true
+          volumes:
+            - name: prompts
+              configMap:
+                name: iot-report-prompts
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/part-of: llm-router
+  name: iot-report-prompts
+  namespace: llm-router
+data:
+  01-lab: |
+    You are the cluster's IT operator. Do ONE lab/cluster health check and post the result.
+    1. export TOKEN=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token) and use wget with --header="Authorization: Bearer $TOKEN" --ca-certificate=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+    2. Fetch https://kubernetes.default.svc/api/v1/nodes (node conditions), https://kubernetes.default.svc/apis/metrics.k8s.io/v1beta1/nodes (real CPU/RAM%), https://kubernetes.default.svc/api/v1/events (recent warnings), and https://kubernetes.default.svc/apis/metrics.k8s.io/v1beta1/pods (pick per node the top pod by CPU and the top pod by memory; nodes: the-bear aka the-pi, and vaio-server aka vaio).
+    3. POST to ${IOT_API_URL}/api/messages:
+       wget -q -O - --header='Content-Type: application/json' --post-data='{"title":"Lab","message":"<ONE VERY SHORT headline, max ~60 chars>","desc":"<all the numbers: per-node cpu/ram%, conditions, event names, issue details>"}' ${IOT_API_URL}/api/messages
+       plus one "Top" message per node: {"title":"Top","message":"<ONE short line: node + top pod name>","desc":"top CPU pod with exact value + top RAM pod with exact value"}
+    RULE: the message field must be SO short it always renders fully with no truncation (target max 60 chars). Put every detail and number into desc (max ~300 chars). Post, then stop.
+  02-sensors: |
+    Check the sensor readings and post the result.
+    1. GET ${IOT_API_URL}/api/status and /api/state (wget). Note MQTT state, latest dht11 (temp_c, humidity_pct), ldr, and which sensors are stale.
+    POST to ${IOT_API_URL}/api/messages: {"title":"Sensors","message":"<ONE VERY SHORT line, max ~60 chars>","desc":"<ldr value, exact temp/humidity, stale sensor names and their last_seen, MQTT state>"}
+    RULE: message field max ~60 chars, details in desc. Then stop.
+  03-network: |
+    Run a FULL network analysis and post the result.
+    1. ping -c4 1.1.1.1 and ping -c4 8.8.8.8 - record avg rtt and loss %.
+    2. Measure download: start=$(date +%s); wget -q -T 10 -O /dev/null 'https://speed.cloudflare.com/__down?bytes=10000000'; end=$(date +%s); echo $((10000000/(end-start))) bytes/s
+    3. Judge if it is good for gaming (rtt under 50ms, ~0% loss, >=20Mbps).
+    POST to ${IOT_API_URL}/api/messages: {"title":"Internet","message":"<ONE VERY SHORT line, max ~60 chars, e.g. 'Net: 40Mbps, 42ms, 0% loss - OK for gaming'>","desc":"<ping stats for both hosts, measured speed, gaming verdict reasoning>"}
+    RULE: message field max ~60 chars, details in desc. Then stop.
+  04-weather: |
+    Give a weather + seasonal/regional/health briefing, plus wisdom.
+    1. Run `date` and `date -u` for local date/time. State the season for the region (northern Africa, timezone Africa/Tripoli).
+    2. Fetch outdoor conditions: wget -qO- 'https://wttr.in/?format=%t+%h+%C' or websearch.
+    3. GET ${IOT_API_URL}/api/state for the indoor dht11 reading.
+    POST to ${IOT_API_URL}/api/messages:
+     - {"title":"Weather","message":"<ONE VERY SHORT line, max ~60 chars, e.g. 'Out 29C/56% vs room 24.4C/33%'>","desc":"<date/time local + UTC, season, region, outdoor conditions, room reading, and the practical comfort/health advice (hydration, ventilation, AC)>"}
+     - {"title":"Wisdom","message":"<a very short poetic phrase, max ~40 chars>","desc":"<the full practical seasonal sentence with its context>"}
+    RULE: message fields stay tiny, all context goes in desc. Then stop.
+  05-news: |
+    Find 3 genuinely useful, current news headlines and post each as its own message.
+    Use your websearch/webfetch tools. If search is unavailable, post a single short line saying so.
+    For each headline POST to ${IOT_API_URL}/api/messages: {"title":"News","message":"<headline, ONE VERY SHORT line max ~60 chars>","desc":"<one-sentence context and why it matters>"}
+    RULE: message field max ~60 chars, context in desc. Then stop.
+  06-summary: |
+    You are the operations supervisor. Your colleague stages just posted their findings (Lab, Top, Sensors, Internet, Weather, Wisdom, News) to the api-server.
+    1. GET ${IOT_API_URL}/api/messages?limit=40 to read the latest messages (newest first).
+    2. Run `date -u` and note the current date/time.
+    3. Compose the overall status and the single most important watch item.
+    POST to ${IOT_API_URL}/api/messages: {"title":"Summary","message":"<ONE VERY SHORT line, max ~60 chars, starting with date/time>","desc":"<the watch item and the reasoning from the fresh messages>"}
+    RULE: message field max ~60 chars, details in desc. Then stop.
+  07-history: |
+    You are the trend analyst. Compare today's briefing against history.
+    1. GET ${IOT_API_URL}/api/messages?limit=100 (titles include Lab, Top, Sensors, Internet, Weather, News, Summary, Insight).
+    2. Identify real trends: temp/humidity curve, network speed/latency stability, recurring issues (e.g. mq-why/direct-consumer-go), sensors that are always stale, anything that changed vs earlier messages.
+    3. POST up to two messages titled Insight to ${IOT_API_URL}/api/messages: {"title":"Insight","message":"<ONE VERY SHORT line finding, max ~60 chars>","desc":"<the evidence: which messages/values you compared and what they show>"}
+    RULE: message field max ~60 chars, evidence in desc. Then stop.
+  03-cudy: |
+    Check the Cudy 4G Router metrics and post a comprehensive result.
+    1. Fetch Cudy history from the api-server using wget. The router collects detailed metrics like signal strength, band, and traffic.
+       To get the latest values for key metrics over the last 15 minutes, run this bash loop:
+       now=$(date +%s); start=$((now - 900))
+       for m in rssi rsrp sinr band clients_count session_traffic_bytes; do
+         echo "$m:"
+         wget -qO- "${IOT_API_URL}/api/history?query=%7B__name__%3D%22sensor_cudy_$m%22%7D&start=$start&end=$now" | grep -o '\[[0-9]*\,[^]]*\]' | tail -n 1
+       done
+    2. Review the data (if it is empty, the collector is disconnected). Calculate traffic in MB/GB if possible.
+    3. POST to ${IOT_API_URL}/api/messages: {"title":"Cudy","message":"<ONE VERY SHORT summary line>","desc":"<rich detailed metrics including signal health (RSSI/RSRP), Band, active clients, and session traffic transferred>"}
+    RULE: message field max ~60 chars. Then stop.

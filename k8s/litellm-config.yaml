@@ -1,0 +1,46 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: litellm-config
+  namespace: llm-router
+data:
+  config.yaml: |
+    # Gateway policy. Two layers, per GOVERNANCE-POLICY-2026-09-16.md:
+    #
+    #   - Git bootstrap (this file): the reviewed, versioned starting point.
+    #     Local-only aliases. A fresh apply with an empty runtime store must yield
+    #     a working local-only gateway.
+    #   - Runtime store: LabOps keeps desired aliases/budgets in gateway_config
+    #     (appdb) and renders this config file (bootstrap + runtime overrides) into
+    #     the litellm-config ConfigMap. Provider credentials are separate reusable
+    #     LiteLLM records in its isolated database so rotations are hot.
+
+    model_list:
+      - model_name: local-private
+        litellm_params:
+          model: ollama/qwen2.5-coder:1.5b
+          api_base: os.environ/OLLAMA_API_BASE
+          timeout: 300
+          stream_timeout: 300
+      - model_name: local-fast
+        litellm_params:
+          model: ollama/qwen2.5-coder:1.5b
+          api_base: os.environ/OLLAMA_API_BASE
+          timeout: 300
+          stream_timeout: 300
+
+    litellm_settings:
+      drop_params: true
+      set_verbose: false
+
+    router_settings:
+      routing_strategy: simple-shuffle
+      num_retries: 0
+      request_timeout: 300
+
+    general_settings:
+      master_key: os.environ/LITELLM_MASTER_KEY
+      store_model_in_db: true
+      allow_client_side_credentials: false
+      disable_spend_logs: true
+      disable_master_key_return: true

@@ -1,0 +1,140 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opencode
+  namespace: llm-router
+  labels:
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/part-of: llm-router
+    app: opencode
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: opencode
+  template:
+    metadata:
+      labels:
+        app: opencode
+        app.kubernetes.io/part-of: llm-router
+        app.kubernetes.io/managed-by: argocd
+    spec:
+      serviceAccountName: opencode-bot
+      automountServiceAccountToken: true
+      nodeSelector:
+        kubernetes.io/hostname: vaio-server
+      initContainers:
+        - name: configure-gateway
+          image: ghcr.io/anomalyco/opencode:1.19.5
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              umask 077
+              sed 's|litellm[.]gateway[.]svc[.]cluster[.]local|litellm.llm-router.svc.cluster.local|g' \
+                /source/opencode.json > /rendered/opencode.json
+              test -s /rendered/opencode.json
+              grep -qF 'litellm.llm-router.svc.cluster.local' /rendered/opencode.json
+          volumeMounts:
+            - name: opencode-config-source
+              mountPath: /source
+              readOnly: true
+            - name: opencode-config
+              mountPath: /rendered
+        - name: trust-cluster-ca
+          image: ghcr.io/anomalyco/opencode:1.19.5
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c"]
+          args: ["cp /etc/ssl/certs/ca-certificates.crt /trusted-ca/ca-certificates.crt && cat /var/run/secrets/kubernetes.io/serviceaccount/ca.crt >> /trusted-ca/ca-certificates.crt"]
+          volumeMounts:
+            - name: trusted-ca
+              mountPath: /trusted-ca
+      containers:
+        - name: opencode
+          image: ghcr.io/anomalyco/opencode:1.19.5
+          imagePullPolicy: IfNotPresent
+          workingDir: /workspace
+          args:
+            - serve
+            - --hostname
+            - 0.0.0.0
+            - --port
+            - "4096"
+          env:
+            - name: OPENCODE_SERVER_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: opencode-server
+                  key: OPENCODE_SERVER_USERNAME
+            - name: OPENCODE_SERVER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: opencode-server
+                  key: OPENCODE_SERVER_PASSWORD
+          ports:
+            - containerPort: 4096
+              name: http
+          readinessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 1000m
+              memory: 1Gi
+          volumeMounts:
+            - name: opencode-data
+              mountPath: /root
+            - name: opencode-workspace
+              mountPath: /workspace
+            - name: trusted-ca
+              mountPath: /etc/ssl/certs/ca-certificates.crt
+              subPath: ca-certificates.crt
+            - name: opencode-config
+              mountPath: /root/.config/opencode/opencode.json
+              subPath: opencode.json
+              readOnly: true
+      volumes:
+        - name: opencode-data
+          persistentVolumeClaim:
+            claimName: opencode-data
+        - name: opencode-workspace
+          hostPath:
+            path: /home/vaio/opencode-workspace
+            type: Directory
+        - name: trusted-ca
+          emptyDir: {}
+        - name: opencode-config
+          emptyDir:
+            medium: Memory
+        - name: opencode-config-source
+          secret:
+            secretName: opencode-config
+            defaultMode: 0600
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/part-of: llm-router
+  name: opencode
+  namespace: llm-router
+spec:
+  selector:
+    app: opencode
+  ports:
+    - port: 4096
+      targetPort: http
+  type: ClusterIP
