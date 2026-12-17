@@ -50,9 +50,12 @@ func withID(f func(http.ResponseWriter, *http.Request, int64)) http.HandlerFunc 
 
 func New(token string, s *scheduler.Scheduler) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/models", func(w http.ResponseWriter, r *http.Request) {
-		reply(w, 200, map[string]any{"aliases": scheduler.Aliases, "native_free": s.Router.Free}, nil)
-	})
+	models := func(w http.ResponseWriter, r *http.Request) {
+		aliases, err := s.Store.SeededAliases(r.Context(), scheduler.Aliases)
+		reply(w, 200, map[string]any{"aliases": aliases, "native_free": s.Router.Free}, err)
+	}
+	mux.HandleFunc("GET /v1/models", models)
+	mux.HandleFunc("GET /api/v1/models", models)
 	mux.HandleFunc("GET /v1/opencode.json", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, 200, opencode.Generate(scheduler.Aliases, s.Router.Free), nil)
 	})
@@ -125,6 +128,23 @@ func New(token string, s *scheduler.Scheduler) http.Handler {
 	}))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
+		if r.Method == http.MethodGet {
+			switch r.URL.Path {
+			case "/healthz":
+				reply(w, 200, true, nil)
+				return
+			case "/readyz":
+				ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+				defer cancel()
+				aliases, err := s.Store.SeededAliases(ctx, scheduler.Aliases)
+				if err != nil || len(aliases) != len(scheduler.Aliases) {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				reply(w, 200, true, nil)
+				return
+			}
+		}
 		if token == "" || len(r.Header.Values("Authorization")) != 1 || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			w.WriteHeader(401)

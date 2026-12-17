@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -70,6 +71,11 @@ func TestPostgresScheduler(t *testing.T) {
 	store := db.Store{DB: pool}
 	for range 2 {
 		check(store.Migrate(ctx, nil))
+	}
+	aliases, err := store.SeededAliases(ctx, Aliases)
+	check(err)
+	if !slices.Equal(aliases, Aliases) {
+		t.Fatal("unexpected model aliases")
 	}
 	var count int
 	check(pool.QueryRowContext(ctx, "SELECT count(*) FROM ai_models").Scan(&count))

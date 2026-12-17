@@ -32,7 +32,9 @@ cluster network for internal HTTP and PostgreSQL traffic.
 
 ## API
 
-All calls require the Authorization bearer header. Send JSON to
+GET /healthz checks process health. GET /readyz checks database access and
+the four approved aliases. Both probes are unauthenticated.
+All other calls require the Authorization bearer header. Send JSON to
 `POST /v1/tasks` to create a task and receive its numeric ID.
 
 ```json
@@ -57,7 +59,7 @@ The shared OpenCode server has cloud access.
 
 | Request | Effect |
 | --- | --- |
-| GET /v1/models | List aliases and allowed native IDs |
+| GET /api/v1/models or /v1/models | List aliases and allowed native IDs |
 | GET /v1/tasks | List enabled task metadata |
 | DELETE /v1/tasks/{id} | Disable future triggers, leaving existing runs intact |
 | POST /v1/tasks/{id}/run | Queue a manual run and return its ID in an array |

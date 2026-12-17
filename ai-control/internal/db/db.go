@@ -138,3 +138,22 @@ FROM ai_task_runs WHERE $1::bigint=0 OR id=$1 ORDER BY id DESC LIMIT 100`, id)
 	}
 	return list, rows.Err()
 }
+
+// SeededAliases returns only approved gateway and local aliases present in PostgreSQL.
+func (s Store) SeededAliases(ctx context.Context, approved []string) ([]string, error) {
+	rows, err := s.QueryContext(ctx, `SELECT alias FROM ai_models
+ WHERE alias = ANY($1::text[]) ORDER BY array_position($1::text[], alias)`, approved)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var aliases []string
+	for rows.Next() {
+		var alias string
+		if err := rows.Scan(&alias); err != nil {
+			return nil, err
+		}
+		aliases = append(aliases, alias)
+	}
+	return aliases, rows.Err()
+}

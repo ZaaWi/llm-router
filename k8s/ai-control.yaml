@@ -37,9 +37,10 @@ spec:
             - name: http
               containerPort: 8080
           readinessProbe:
-            tcpSocket: {port: http}
+            httpGet: {path: /readyz, port: http}
+            timeoutSeconds: 3
           livenessProbe:
-            tcpSocket: {port: http}
+            httpGet: {path: /healthz, port: http}
             initialDelaySeconds: 35
           resources:
             requests: {cpu: 25m, memory: 32Mi}
