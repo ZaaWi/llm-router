@@ -10,6 +10,8 @@ spec:
   ingress:
     - from:
         - podSelector:
+            matchLabels: {app: ai-control}
+        - podSelector:
             matchLabels: {app: opencode}
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: backops}
@@ -52,6 +54,8 @@ spec:
   ingress:
     - from:
         - podSelector:
+            matchLabels: {app: ai-control}
+        - podSelector:
             matchLabels: {app: litellm}
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: backops}
@@ -74,6 +78,8 @@ spec:
   policyTypes: [Ingress, Egress]
   ingress:
     - from:
+        - podSelector:
+            matchLabels: {app: ai-control}
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: backops}
           podSelector:
@@ -106,7 +112,7 @@ spec:
     matchExpressions:
       - key: app
         operator: In
-        values: [litellm, opencode]
+        values: [litellm, opencode, ai-control]
   policyTypes: [Egress]
   egress:
     - to:
@@ -133,3 +139,42 @@ spec:
       ports:
         - {port: 53, protocol: TCP}
         - {port: 53, protocol: UDP}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ai-control
+  namespace: llm-router
+spec:
+  podSelector:
+    matchLabels: {app: ai-control}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: backops}
+      ports:
+        - {port: 8080, protocol: TCP}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: database}
+          podSelector:
+            matchLabels: {app: postgres}
+      ports:
+        - {port: 5432, protocol: TCP}
+    - to:
+        - podSelector:
+            matchLabels: {app: litellm}
+      ports:
+        - {port: 4000, protocol: TCP}
+    - to:
+        - podSelector:
+            matchLabels: {app: opencode}
+      ports:
+        - {port: 4096, protocol: TCP}
+    - to:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: ollama}
+      ports:
+        - {port: 11434, protocol: TCP}

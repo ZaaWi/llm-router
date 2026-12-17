@@ -1,0 +1,76 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ai-control
+  namespace: llm-router
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: ai-control}
+  template:
+    metadata:
+      labels:
+        app: ai-control
+        app.kubernetes.io/part-of: llm-router
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        kubernetes.io/hostname: vaio-server
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: ai-control
+          image: ghcr.io/zaawi/llm-router-ai-control:latest
+          imagePullPolicy: Always
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            tcpSocket: {port: http}
+          livenessProbe:
+            tcpSocket: {port: http}
+            initialDelaySeconds: 35
+          resources:
+            requests: {cpu: 25m, memory: 32Mi}
+            limits: {cpu: 500m, memory: 192Mi}
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef: {name: ai-control-db-credentials, key: DATABASE_URL}
+            - name: AI_CONTROL_TOKEN
+              valueFrom:
+                secretKeyRef: {name: ai-control, key: AI_CONTROL_TOKEN}
+            - name: LITELLM_INFERENCE_KEY
+              valueFrom:
+                secretKeyRef: {name: ai-control, key: LITELLM_INFERENCE_KEY}
+            - name: OPENCODE_SERVER_USERNAME
+              valueFrom:
+                secretKeyRef: {name: opencode-server, key: OPENCODE_SERVER_USERNAME}
+            - name: OPENCODE_SERVER_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: opencode-server, key: OPENCODE_SERVER_PASSWORD}
+            - name: OPENCODE_FREE_MODELS
+              value: ""
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ai-control
+  namespace: llm-router
+spec:
+  selector: {app: ai-control}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
