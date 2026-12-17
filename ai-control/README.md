@@ -65,13 +65,16 @@ The shared OpenCode server has cloud access.
 | POST /v1/tasks/{id}/run | Queue a manual run and return its ID in an array |
 | POST /v1/events/{name} | Queue matching tasks and return run IDs |
 | GET /v1/runs | Latest 100 runs |
-| GET /v1/runs/{id} | Status, trigger and timestamps |
+| GET /v1/runs/{id} | Status, timestamps, duration_ms, model_used, output_text and error_text |
 | POST /v1/runs/{id}/cancel | Cancel queued or active work and attempt upstream abort |
 | GET /v1/opencode/health | Check authenticated server health |
 | POST /v1/providers/{provider}/validate | Validate a JSON key field against openrouter or nvidia |
 
-Prompts persist in PostgreSQL. Keep credentials out of prompts. Run history
-omits prompts, generated text and upstream diagnostics. OpenCode maintains
+Prompts persist in PostgreSQL. Keep credentials out of prompts. Both run endpoints include nullable results. Use
+`?summary=true` on the list to omit output during polling. Chat results use
+the returned model ID when available, otherwise the requested route. Output
+is capped at 16 KiB with best-effort credential redaction. Treat results as
+sensitive. Errors never include raw provider responses. OpenCode maintains
 its own session data. Provider validation checks endpoint access only.
 
 ## Tests

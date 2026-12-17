@@ -109,6 +109,11 @@ func New(token string, s *scheduler.Scheduler) http.Handler {
 		reply(w, 202, ids, err)
 	})
 	mux.HandleFunc("GET /v1/runs", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("summary") == "true" {
+			runs, err := s.Store.RunSummaries(r.Context())
+			reply(w, 200, runs, err)
+			return
+		}
 		runs, err := s.Store.Runs(r.Context(), 0)
 		reply(w, 200, runs, err)
 	})

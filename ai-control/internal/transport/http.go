@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"time"
@@ -18,6 +19,13 @@ var client = &http.Client{
 }
 
 var ErrUpstream = errors.New("upstream request failed")
+
+// HTTPError carries only the status, never headers, URLs or provider data.
+type HTTPError int
+
+func (e HTTPError) Error() string {
+	return fmt.Sprintf("Upstream HTTP %d (%s).", int(e), http.StatusText(int(e)))
+}
 
 type Auth struct{ Bearer, User, Password string }
 
@@ -45,7 +53,7 @@ func (a Auth) Do(ctx context.Context, method, url string, in, out any) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
-		return ErrUpstream
+		return HTTPError(resp.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20+1))
 	if err != nil || len(data) > 4<<20 || (out != nil && json.Unmarshal(data, out) != nil) {

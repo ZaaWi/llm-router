@@ -12,6 +12,9 @@ import (
 //go:embed 001_init.sql
 var schema string
 
+//go:embed 002_run_results.sql
+var runResults string
+
 type Store struct{ *sql.DB }
 
 type Task struct {
@@ -27,6 +30,10 @@ type Task struct {
 }
 
 type Run struct {
+	Output   *string    `json:"output_text"`
+	Error    *string    `json:"error_text"`
+	Duration *int64     `json:"duration_ms"`
+	Model    *string    `json:"model_used"`
 	ID       int64      `json:"id"`
 	TaskID   int64      `json:"task_id"`
 	Trigger  string     `json:"trigger"`
@@ -42,7 +49,7 @@ func (s Store) Migrate(ctx context.Context, free []string) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, schema); err != nil {
+	if _, err = tx.ExecContext(ctx, schema+"\n"+runResults); err != nil {
 		return err
 	}
 	for _, model := range free {
@@ -109,21 +116,35 @@ ON CONFLICT DO NOTHING RETURNING id`, trigger, minute, id, event)
 func (s Store) Claim(ctx context.Context) (int64, Task, error) {
 	var t Task
 	var id int64
-	err := s.QueryRowContext(ctx, `UPDATE ai_task_runs r SET status='running',started_at=now()
+	err := s.QueryRowContext(ctx, `UPDATE ai_task_runs r SET status='running',started_at=now(),model_used=t.model
 FROM ai_tasks t WHERE t.id=r.task_id AND r.id=(
  SELECT id FROM ai_task_runs WHERE status='queued' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
 RETURNING r.id,t.id,t.name,t.class,t.model,t.runner,t.prompt,t.cron,t.event,t.timeout_seconds`).Scan(&id, &t.ID, &t.Name, &t.Class, &t.Model, &t.Runner, &t.Prompt, &t.Cron, &t.Event, &t.Timeout)
 	return id, t, err
 }
 
-func (s Store) Finish(ctx context.Context, id int64, status string) error {
-	return s.QueryRowContext(ctx, `UPDATE ai_task_runs SET status=$2,finished_at=now()
-WHERE id=$1 AND status IN ('queued','running') RETURNING id`, id, status).Scan(&id)
+func (s Store) Finish(ctx context.Context, id int64, status, output, model, message string) error {
+	if status != "succeeded" {
+		output = ""
+	}
+	return s.QueryRowContext(ctx, `UPDATE ai_task_runs SET status=$2,finished_at=now(),
+ duration_ms=GREATEST(0, floor(extract(epoch FROM (now()-started_at))*1000)::bigint),
+ output_text=NULLIF($3,''),model_used=COALESCE(NULLIF($4,''),model_used),error_text=NULLIF($5,'')
+WHERE id=$1 AND status IN ('queued','running') RETURNING id`, id, status, safeOutput(output), safeModel(model), message).Scan(&id)
 }
 
 func (s Store) Runs(ctx context.Context, id int64) ([]Run, error) {
-	rows, err := s.QueryContext(ctx, `SELECT id,task_id,trigger_type,status,created_at,started_at,finished_at
-FROM ai_task_runs WHERE $1::bigint=0 OR id=$1 ORDER BY id DESC LIMIT 100`, id)
+	return s.queryRuns(ctx, id, true)
+}
+
+func (s Store) RunSummaries(ctx context.Context) ([]Run, error) {
+	return s.queryRuns(ctx, 0, false)
+}
+
+func (s Store) queryRuns(ctx context.Context, id int64, full bool) ([]Run, error) {
+	rows, err := s.QueryContext(ctx, `SELECT id,task_id,trigger_type,status,created_at,started_at,finished_at,
+ CASE WHEN $2 THEN output_text END,error_text,duration_ms,model_used
+FROM ai_task_runs WHERE $1::bigint=0 OR id=$1 ORDER BY id DESC LIMIT 100`, id, full)
 	if err != nil {
 		return nil, err
 	}
@@ -131,7 +152,7 @@ FROM ai_task_runs WHERE $1::bigint=0 OR id=$1 ORDER BY id DESC LIMIT 100`, id)
 	list := []Run{}
 	for rows.Next() {
 		var r Run
-		if err := rows.Scan(&r.ID, &r.TaskID, &r.Trigger, &r.Status, &r.Created, &r.Started, &r.Finished); err != nil {
+		if err := rows.Scan(&r.ID, &r.TaskID, &r.Trigger, &r.Status, &r.Created, &r.Started, &r.Finished, &r.Output, &r.Error, &r.Duration, &r.Model); err != nil {
 			return nil, err
 		}
 		list = append(list, r)

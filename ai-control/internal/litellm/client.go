@@ -8,18 +8,25 @@ import (
 
 type Client struct{ Base, Key string }
 
-func (c Client) Chat(ctx context.Context, model, prompt string) (string, error) {
+func (c Client) Chat(ctx context.Context, model, prompt string) (string, string, error) {
 	var reply struct {
+		Model   string
 		Choices []struct{ Message struct{ Content string } }
 	}
 	err := (transport.Auth{Bearer: c.Key}).Do(ctx, "POST", c.Base+"/v1/chat/completions", map[string]any{
 		"model":    model,
 		"messages": []map[string]string{{"role": "user", "content": prompt}},
 	}, &reply)
-	if err != nil || len(reply.Choices) == 0 || reply.Choices[0].Message.Content == "" {
-		return "", transport.ErrUpstream
+	if err != nil {
+		return "", model, err
 	}
-	return reply.Choices[0].Message.Content, nil
+	if len(reply.Choices) == 0 || reply.Choices[0].Message.Content == "" {
+		return "", model, transport.ErrUpstream
+	}
+	if reply.Model != "" {
+		model = reply.Model
+	}
+	return reply.Choices[0].Message.Content, model, nil
 }
 
 // Management operations require separately provisioned credentials.

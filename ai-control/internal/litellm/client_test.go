@@ -23,7 +23,11 @@ func TestClient(t *testing.T) {
 			w.WriteHeader(403)
 			w.Write([]byte("sensitive upstream response"))
 		case "/v1/chat/completions":
-			w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+			if in["model"] == "busy" {
+				http.Error(w, "private diagnostic", 429)
+				return
+			}
+			w.Write([]byte(`{"model":"actual","choices":[{"message":{"content":"ok"}}]}`))
 		default:
 			t.Error("wrong path")
 		}
@@ -32,8 +36,11 @@ func TestClient(t *testing.T) {
 	ctx := t.Context()
 	c := Client{Base: srv.URL, Key: "mock"}
 	a := Admin{Base: srv.URL, Key: "mock"}
-	if got, err := c.Chat(ctx, "hybrid-general", "hello"); err != nil || got != "ok" {
+	if got, model, err := c.Chat(ctx, "hybrid-general", "hello"); err != nil || got != "ok" || model != "actual" {
 		t.Error("chat failed")
+	}
+	if _, _, err := c.Chat(ctx, "busy", "hello"); err == nil || err.Error() != "Upstream HTTP 429 (Too Many Requests)." {
+		t.Error("unsafe or missing status")
 	}
 	if err := a.CreateCredential(ctx, "test", "openrouter", "mock"); err != nil {
 		t.Error(err)

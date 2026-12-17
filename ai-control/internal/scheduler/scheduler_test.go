@@ -156,4 +156,28 @@ func TestPostgresScheduler(t *testing.T) {
 	wait(timeouts[0], "timed_out")
 	close(release)
 	wait(events[0], "succeeded")
+	runs, err = store.Runs(ctx, 0)
+	check(err)
+	for _, r := range runs {
+		if r.Duration == nil {
+			t.Error("missing duration")
+		}
+		if r.Started != nil && r.Model == nil {
+			t.Error("missing route")
+		}
+		if r.Status == "succeeded" {
+			if r.Output == nil || *r.Output != "done" || r.Error != nil {
+				t.Error("missing completion")
+			}
+		} else if r.Error == nil || r.Output != nil {
+			t.Error("missing failure reason")
+		}
+	}
+	summaries, err := store.RunSummaries(ctx)
+	check(err)
+	for _, r := range summaries {
+		if r.Output != nil {
+			t.Error("output in summary")
+		}
+	}
 }
