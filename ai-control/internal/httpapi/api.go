@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/zaawi/llm-router/ai-control/internal/db"
@@ -55,7 +56,6 @@ func New(token string, s *scheduler.Scheduler) http.Handler {
 		reply(w, 200, map[string]any{"aliases": aliases, "native_free": s.Router.Free}, err)
 	}
 	mux.HandleFunc("GET /v1/models", models)
-	mux.HandleFunc("GET /api/v1/models", models)
 	mux.HandleFunc("GET /v1/opencode.json", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, 200, opencode.Generate(scheduler.Aliases, s.Router.Free), nil)
 	})
@@ -126,6 +126,7 @@ func New(token string, s *scheduler.Scheduler) http.Handler {
 	mux.HandleFunc("POST /v1/runs/{id}/cancel", withID(func(w http.ResponseWriter, r *http.Request, id int64) {
 		reply(w, 200, true, s.Cancel(r.Context(), id))
 	}))
+	api := http.StripPrefix("/api", mux)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if r.Method == http.MethodGet {
@@ -152,6 +153,10 @@ func New(token string, s *scheduler.Scheduler) http.Handler {
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		defer cancel()
+		if strings.HasPrefix(r.URL.Path, "/api/v1/") {
+			api.ServeHTTP(w, r.WithContext(ctx))
+			return
+		}
 		mux.ServeHTTP(w, r.WithContext(ctx))
 	})
 }

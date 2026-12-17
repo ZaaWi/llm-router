@@ -39,9 +39,12 @@ spec:
           readinessProbe:
             httpGet: {path: /readyz, port: http}
             timeoutSeconds: 3
+          startupProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+            failureThreshold: 18
           livenessProbe:
             httpGet: {path: /healthz, port: http}
-            initialDelaySeconds: 35
           resources:
             requests: {cpu: 25m, memory: 32Mi}
             limits: {cpu: 500m, memory: 192Mi}

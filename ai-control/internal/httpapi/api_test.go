@@ -17,6 +17,7 @@ func TestAuthAndValidation(t *testing.T) {
 	}{
 		{"GET", "/healthz", "", "", 200},
 		{"GET", "/api/v1/models", "", "", 401},
+		{"POST", "/api/v1/tasks", "Bearer " + token, "{", 400},
 		{"GET", "/v1/models", "", "", 401},
 		{"GET", "/v1/models", "Bearer wrong", "", 401},
 		{"GET", "/v1/opencode.json", "Bearer " + token, "", 200},

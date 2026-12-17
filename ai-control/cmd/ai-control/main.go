@@ -33,6 +33,12 @@ func main() {
 	defer pool.Close()
 	pool.SetMaxOpenConns(12)
 	store := db.Store{DB: pool}
+	if err := store.WaitReady(ctx); err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		log.Fatal("database unavailable")
+	}
 	initCtx, stop := context.WithTimeout(ctx, 30*time.Second)
 	if store.Migrate(initCtx, c.Free) != nil {
 		log.Fatal("database migration failed")

@@ -34,7 +34,7 @@ cluster network for internal HTTP and PostgreSQL traffic.
 
 GET /healthz checks process health. GET /readyz checks database access and
 the four approved aliases. Both probes are unauthenticated.
-All other calls require the Authorization bearer header. Send JSON to
+All `/v1/` routes also accept the `/api/v1/` prefix. All other calls require the Authorization bearer header. Send JSON to
 `POST /v1/tasks` to create a task and receive its numeric ID.
 
 ```json
