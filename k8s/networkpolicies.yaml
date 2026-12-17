@@ -74,7 +74,6 @@ spec:
   policyTypes: [Ingress, Egress]
   ingress:
     - from:
-        - podSelector:
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: backops}
           podSelector:
