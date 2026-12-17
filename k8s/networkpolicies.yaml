@@ -75,7 +75,6 @@ spec:
   ingress:
     - from:
         - podSelector:
-            matchLabels: {app: iot-report}
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: backops}
           podSelector:

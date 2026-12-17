@@ -8,6 +8,5 @@ resources:
   - ollama-models-pvc.yaml
   - ollama.yaml
   - opencode-data.yaml
-  - opencode-report.yaml
   - opencode.yaml
   - rbac.yaml

@@ -28,5 +28,4 @@ jobs:
           yamllint -c .yamllint.yml .
       - name: Render Kubernetes manifests
         run: |
-          "$(go env GOPATH)/bin/kustomize" build gateway/litellm
-          "$(go env GOPATH)/bin/kustomize" build deploy/ollama
+          "$(go env GOPATH)/bin/kustomize" build k8s
