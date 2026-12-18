@@ -153,14 +153,8 @@ func Apply(ctx context.Context, models []db.Model) error {
 
 // Bootstrap existing installations before the first operator mutation.
 func Bootstrap(ctx context.Context, s db.Store) error {
-	var doc struct{ Metadata struct{ Name string } }
-	if e := kube(ctx, keys, nil, &doc); errors.Is(e, os.ErrNotExist) {
-		data := map[string][]byte{"OPENROUTER_API_KEY": []byte(os.Getenv("OPENROUTER_API_KEY")), "NVIDIA_NIM_API_KEY": []byte(os.Getenv("NVIDIA_NIM_API_KEY"))}
-		if e = kube(ctx, keys, obj{"apiVersion": "v1", "kind": "Secret", "metadata": obj{"name": "ai-provider-keys", "namespace": "llm-router"}, "data": data}, nil); e != nil {
-			return e
-		}
-	} else if e != nil {
-		return e
+	if _, err := Keys(ctx); err != nil {
+		return err
 	}
 	models, e := s.Models(ctx)
 	if e != nil {

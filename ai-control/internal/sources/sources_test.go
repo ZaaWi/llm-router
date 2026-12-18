@@ -42,3 +42,20 @@ func TestWatchdogHistory(t *testing.T) {
 		t.Fatal("watchdog snapshot did not retain bounded recent history")
 	}
 }
+
+func TestRouterProjection(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/state" {
+			w.Write([]byte(`{"cudy":{"clients":{"count":4,"clients":["sensitive"]},"cellular":{"rsrp":-91,"public_ip":"sensitive"}}}`))
+			return
+		}
+		w.Write([]byte(`{"usage":{"current_bytes":100},"selected_cycle":"sensitive"}`))
+	}))
+	defer srv.Close()
+	s := Registry["pimix.cudy_status"].(source)
+	s.base = srv.URL
+	data, err := s.Fetch(t.Context(), nil)
+	if err != nil || strings.Contains(data, "sensitive") || !strings.Contains(data, "current_bytes") || !strings.Contains(data, "rsrp") || !strings.Contains(data, "count") {
+		t.Fatal("incorrect router context")
+	}
+}

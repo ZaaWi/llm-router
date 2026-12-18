@@ -81,7 +81,7 @@ func (s source) Fetch(ctx context.Context, _ map[string]string) (string, error) 
 			}
 			// LabOps appends events oldest first. Exclude client inventories and policy.
 			recent := []map[string]any{}
-			remaining := 16 << 10
+			remaining := 3 << 10
 			for i := len(alerts) - 1; i >= 0; i-- {
 				event, ok := alerts[i].(map[string]any)
 				if !ok {
@@ -108,6 +108,14 @@ func (s source) Fetch(ctx context.Context, _ map[string]string) (string, error) 
 			}
 			data = map[string]any{"latest_first": recent, "omitted": len(alerts) - len(recent), "sampled_at": payload["sampled_at"]}
 		}
+		// Keep rolled-up telemetry. Device inventories, IPs, ARP tables and duplicate
+		// per-day billing history are unnecessary for these adapters.
+		if path == "/status/summary" {
+			data = selectFields(data, "sampled_at", "age_sec", "nodes", "watchdog", "sensors")
+		}
+		if path == "/cudy/usage" {
+			data = selectFields(data, "ts", "burn", "usage", "forecast_status", "drift", "enforced")
+		}
 		if path == "/state" {
 			state, _ := data.(map[string]any)
 			keys := []string{"cudy"}
@@ -123,6 +131,13 @@ func (s source) Fetch(ctx context.Context, _ map[string]string) (string, error) 
 			if len(selected) == 0 {
 				return "", errors.New("no telemetry available")
 			}
+			if s.id == "pimix.cudy_status" {
+				router, _ := selected["cudy"].(map[string]any)
+				summary := selectFields(router, "system", "wan", "usage")
+				summary["clients"] = selectFields(router["clients"], "count", "ts")
+				summary["cellular"] = selectFields(router["cellular"], "connected", "network_type", "band", "rsrp", "rsrq", "rssi", "sinr", "connected_seconds", "download_bytes", "upload_bytes", "ts")
+				selected["cudy"] = summary
+			}
 			data = selected
 		}
 		snapshot[path] = scrub(data)
@@ -132,4 +147,15 @@ func (s source) Fetch(ctx context.Context, _ map[string]string) (string, error) 
 		return "", errors.New("snapshot exceeds 32 KiB")
 	}
 	return string(b), e
+}
+
+func selectFields(data any, keys ...string) map[string]any {
+	m, _ := data.(map[string]any)
+	fields := map[string]any{}
+	for _, key := range keys {
+		if v, ok := m[key]; ok {
+			fields[key] = v
+		}
+	}
+	return fields
 }
