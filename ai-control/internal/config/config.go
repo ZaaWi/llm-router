@@ -8,10 +8,9 @@ import (
 )
 
 const (
-	Gateway    = "http://litellm.llm-router.svc.cluster.local:4000"
-	Local      = "http://ollama.llm-router.svc.cluster.local:11434"
-	Agent      = "http://opencode.llm-router.svc.cluster.local:4096"
-	LocalModel = "qwen2.5-coder:1.5b"
+	Gateway = "http://litellm.llm-router.svc.cluster.local:4000"
+	Local   = "http://ollama.llm-router.svc.cluster.local:11434"
+	Agent   = "http://opencode.llm-router.svc.cluster.local:4096"
 )
 
 type Config struct {
@@ -38,7 +37,7 @@ func Load() (Config, error) {
 		if s == "" {
 			continue
 		}
-		if !valid.MatchString(s) {
+		if !valid.MatchString(s) && s != "big-pickle" {
 			return Config{}, errors.New("invalid free model")
 		}
 		c.Free = append(c.Free, s)

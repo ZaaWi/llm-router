@@ -26,23 +26,6 @@ spec:
       nodeSelector:
         kubernetes.io/hostname: vaio-server
       initContainers:
-        - name: configure-gateway
-          image: ghcr.io/anomalyco/opencode:1.19.5
-          imagePullPolicy: IfNotPresent
-          command: ["/bin/sh", "-ec"]
-          args:
-            - |
-              umask 077
-              sed 's|litellm[.]gateway[.]svc[.]cluster[.]local|litellm.llm-router.svc.cluster.local|g' \
-                /source/opencode.json > /rendered/opencode.json
-              test -s /rendered/opencode.json
-              grep -qF 'litellm.llm-router.svc.cluster.local' /rendered/opencode.json
-          volumeMounts:
-            - name: opencode-config-source
-              mountPath: /source
-              readOnly: true
-            - name: opencode-config
-              mountPath: /rendered
         - name: trust-cluster-ca
           image: ghcr.io/anomalyco/opencode:1.19.5
           imagePullPolicy: IfNotPresent
@@ -68,7 +51,6 @@ spec:
                 secretKeyRef:
                   name: ai-control
                   key: LITELLM_INFERENCE_KEY
-                  optional: true
             - name: OPENCODE_SERVER_USERNAME
               valueFrom:
                 secretKeyRef:
@@ -122,12 +104,8 @@ spec:
         - name: trusted-ca
           emptyDir: {}
         - name: opencode-config
-          emptyDir:
-            medium: Memory
-        - name: opencode-config-source
-          secret:
-            secretName: opencode-config
-            defaultMode: 0600
+          configMap:
+            name: ai-opencode
 ---
 apiVersion: v1
 kind: Service

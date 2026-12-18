@@ -20,8 +20,8 @@ func TestAuthAndValidation(t *testing.T) {
 		{"POST", "/api/v1/tasks", "Bearer " + token, "{", 400},
 		{"GET", "/v1/models", "", "", 401},
 		{"GET", "/v1/models", "Bearer wrong", "", 401},
-		{"GET", "/v1/opencode.json", "Bearer " + token, "", 200},
-		{"POST", "/v1/tasks", "Bearer " + token, `{"name":"x","class":"A","runner":"chat","model":"hybrid-general","prompt":"x","timeout_seconds":1}`, 400},
+		{"GET", "/v1/opencode.json", "", "", 401},
+		{"POST", "/v1/tasks", "Bearer " + token, `{"name":"x","class":"A","runner":"chat","execution_mode":"agent","model":"hybrid-general","prompt":"x","timeout_seconds":1}`, 400},
 		{"POST", "/v1/tasks", "Bearer " + token, `{"extra":1}`, 400},
 		{"POST", "/v1/tasks/0/run", "Bearer " + token, "", 400},
 	} {

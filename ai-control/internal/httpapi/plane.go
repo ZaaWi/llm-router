@@ -1,0 +1,195 @@
+package httpapi
+
+import (
+	"errors"
+	"github.com/zaawi/llm-router/ai-control/internal/db"
+	"github.com/zaawi/llm-router/ai-control/internal/providers"
+	"github.com/zaawi/llm-router/ai-control/internal/runtimecfg"
+	"github.com/zaawi/llm-router/ai-control/internal/scheduler"
+	"github.com/zaawi/llm-router/ai-control/internal/sources"
+	"github.com/zaawi/llm-router/ai-control/internal/transport"
+	"net/http"
+	"strings"
+	"sync"
+)
+
+func failure(w http.ResponseWriter, code int, msg string) {
+	reply(w, code, map[string]string{"error": msg}, nil)
+}
+func upstream(w http.ResponseWriter, err error) {
+	var status transport.HTTPError
+	if errors.As(err, &status) {
+		failure(w, 502, status.Error())
+		return
+	}
+	failure(w, 502, err.Error())
+}
+func plane(mux *http.ServeMux, s *scheduler.Scheduler) {
+	var changes sync.Mutex
+	provider := func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		id := r.PathValue("provider")
+		if id != "" && providers.Env[id] == "" && id != "ollama" && id != "opencode" {
+			w.WriteHeader(404)
+			return
+		}
+		client := providers.Client{Store: s.Store, Local: s.Router.Local.Base, Agent: s.Router.Agent}
+		save := r.Method == "PUT"
+		if save {
+			changes.Lock()
+			defer changes.Unlock()
+		}
+		if providers.Env[id] != "" || id == "" || strings.HasSuffix(r.URL.Path, "/stats") {
+			keys, e := runtimecfg.Keys(ctx)
+			if e != nil {
+				upstream(w, e)
+				return
+			}
+			client.Keys = keys
+		}
+		switch {
+		case save:
+			var in struct {
+				Key string `json:"key"`
+			}
+			if providers.Env[id] == "" || !decode(w, r, &in) || len(in.Key) > 4096 || strings.ContainsAny(in.Key, " \r\n\t\x00") || in.Key == "" {
+				failure(w, 400, "invalid provider or key")
+				return
+			}
+			client.Keys[providers.Env[id]] = []byte(in.Key)
+			if e := runtimecfg.Save(ctx, client.Keys); e != nil {
+				upstream(w, e)
+				return
+			}
+			v, e := client.Status(ctx, id, false)
+			reply(w, 200, map[string]any{"configured": v.Configured, "fingerprint": v.Fingerprint, "last_verified": v.Verified}, e)
+		case strings.HasSuffix(r.URL.Path, "/stats"):
+			v, e := client.Stats(ctx)
+			if e != nil {
+				upstream(w, e)
+				return
+			}
+			reply(w, 200, v, nil)
+		case strings.HasSuffix(r.URL.Path, "/models"):
+			v, e := client.Models(ctx, id, r.URL.Query().Get("filter"))
+			if e != nil {
+				upstream(w, e)
+				return
+			}
+			reply(w, 200, v, nil)
+		case id != "":
+			v, e := client.Status(ctx, id, true)
+			if e != nil {
+				upstream(w, e)
+				return
+			}
+			reply(w, 200, v, nil)
+		default:
+			list := make([]providers.Status, 4)
+			var wg sync.WaitGroup
+			for i, p := range []string{"openrouter", "nvidia", "ollama", "opencode"} {
+				wg.Go(func() { list[i], _ = client.Status(ctx, p, true) })
+			}
+			wg.Wait()
+			reply(w, 200, list, nil)
+		}
+	}
+	for _, pattern := range []string{"GET /v1/providers", "PUT /v1/providers/{provider}/key", "POST /v1/providers/{provider}/check", "GET /v1/providers/openrouter/stats", "GET /v1/providers/{provider}/models"} {
+		mux.HandleFunc(pattern, provider)
+	}
+	mux.HandleFunc("GET /v1/context-sources", func(w http.ResponseWriter, r *http.Request) {
+		list := []map[string]string{}
+		for _, a := range sources.Registry {
+			list = append(list, map[string]string{"id": a.ID(), "name": a.Name(), "description": a.Description(), "data_class": a.DataClass()})
+		}
+		reply(w, 200, list, nil)
+	})
+	models := func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		if r.Method != "GET" {
+			changes.Lock()
+			defer changes.Unlock()
+		}
+		rows, e := s.Store.Models(ctx)
+		if e != nil {
+			reply(w, 0, nil, e)
+			return
+		}
+		if r.Method == "GET" {
+			if strings.HasSuffix(r.URL.Path, ".json") {
+				_, o := runtimecfg.Render(rows)
+				reply(w, 200, o, nil)
+				return
+			}
+			aliases, free := []string{}, []string{}
+			for _, m := range rows {
+				if m.Enabled {
+					if m.Runtime == "opencode" {
+						free = append(free, m.Upstream)
+					} else {
+						aliases = append(aliases, m.Alias)
+					}
+				}
+			}
+			reply(w, 200, map[string]any{"aliases": aliases, "native_free": free, "models": rows}, nil)
+			return
+		}
+		alias := r.PathValue("alias")
+		m := db.Model{Alias: alias, Enabled: true, Timeout: 60}
+		if r.Method != "DELETE" && (!decode(w, r, &m) || alias != "" && alias != m.Alias || !scheduler.ModelOK(m, rows)) {
+			failure(w, 400, "invalid model, data class or fallback")
+			return
+		}
+		if !scheduler.Event.MatchString(m.Alias) && !(strings.HasPrefix(m.Alias, "opencode/") && scheduler.Event.MatchString(strings.TrimPrefix(m.Alias, "opencode/")) && (m.Runtime == "opencode" || r.Method == "DELETE")) {
+			failure(w, 400, "invalid alias")
+			return
+		}
+		if e = s.Store.Change(ctx, r.Method, m); e != nil {
+			failure(w, 409, "alias missing, duplicated or referenced")
+			return
+		}
+		next, e := s.Store.Models(ctx)
+		if e == nil {
+			e = runtimecfg.Apply(ctx, next)
+		}
+		if e != nil {
+			failure(w, 503, "Alias saved but runtime reconciliation failed. Re-save to retry.")
+			return
+		}
+		reply(w, 200, true, nil)
+	}
+	for _, p := range []string{"GET /v1/models", "GET /v1/opencode.json", "POST /v1/models", "PUT /v1/models/{alias...}", "DELETE /v1/models/{alias...}"} {
+		mux.HandleFunc(p, models)
+	}
+	task := func(w http.ResponseWriter, r *http.Request, id int64) {
+		var t db.Task
+		if !decode(w, r, &t) || t.ID != 0 && t.ID != id || t.Mode != "" && t.Runner != "" && t.Mode != t.Runner {
+			w.WriteHeader(400)
+			return
+		}
+		if t.Mode != "" {
+			t.Runner = t.Mode
+		}
+		if t.Delivery == "" {
+			t.Delivery = "history"
+		}
+		rows, e := s.Store.Models(r.Context())
+		if e != nil {
+			reply(w, 0, nil, e)
+			return
+		}
+		if !scheduler.Valid(t, rows) || db.Clean(t.Prompt) != t.Prompt || db.Clean(t.Name) != t.Name {
+			failure(w, 400, "invalid or sensitive prompt, schedule, context, delivery or model policy")
+			return
+		}
+		if id != 0 {
+			t.ID = id
+			reply(w, 200, true, s.Store.Update(r.Context(), t))
+			return
+		}
+		id, e = s.Store.Create(r.Context(), t)
+		reply(w, 201, map[string]int64{"id": id}, e)
+	}
+	mux.HandleFunc("POST /v1/tasks", func(w http.ResponseWriter, r *http.Request) { task(w, r, 0) })
+	mux.HandleFunc("PUT /v1/tasks/{id}", withID(task))
+}

@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/zaawi/llm-router/ai-control/internal/db"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -53,11 +55,25 @@ func (a Auth) Do(ctx context.Context, method, url string, in, out any) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
-		return HTTPError(resp.StatusCode)
+		status := HTTPError(resp.StatusCode)
+		var body struct{ Error struct{ Message string } }
+		if json.NewDecoder(io.LimitReader(resp.Body, 65536)).Decode(&body) == nil && body.Error.Message != "" {
+			return fmt.Errorf("%w %s", status, a.Redact(body.Error.Message))
+		}
+		return status
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20+1))
-	if err != nil || len(data) > 4<<20 || (out != nil && json.Unmarshal(data, out) != nil) {
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 12<<20+1))
+	if err != nil || len(data) > 12<<20 || (out != nil && json.Unmarshal(data, out) != nil) {
 		return ErrUpstream
 	}
 	return nil
+}
+
+func (a Auth) Redact(text string) string {
+	for _, key := range []string{a.Password, a.Bearer} {
+		if key != "" {
+			text = strings.ReplaceAll(text, key, "[redacted]")
+		}
+	}
+	return db.Clean(text)
 }

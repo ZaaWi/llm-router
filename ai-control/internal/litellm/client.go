@@ -6,10 +6,17 @@ import (
 	"github.com/zaawi/llm-router/ai-control/internal/transport"
 )
 
-type Client struct{ Base, Key string }
+type Client struct {
+	Base, Key string
+	Usage     func(int64, int64)
+}
 
 func (c Client) Chat(ctx context.Context, model, prompt string) (string, string, error) {
 	var reply struct {
+		Usage *struct {
+			In  int64 `json:"prompt_tokens"`
+			Out int64 `json:"completion_tokens"`
+		}
 		Model   string
 		Choices []struct{ Message struct{ Content string } }
 	}
@@ -23,10 +30,13 @@ func (c Client) Chat(ctx context.Context, model, prompt string) (string, string,
 	if len(reply.Choices) == 0 || reply.Choices[0].Message.Content == "" {
 		return "", model, transport.ErrUpstream
 	}
+	if reply.Usage != nil && c.Usage != nil {
+		c.Usage(reply.Usage.In, reply.Usage.Out)
+	}
 	if reply.Model != "" {
 		model = reply.Model
 	}
-	return reply.Choices[0].Message.Content, model, nil
+	return (transport.Auth{Bearer: c.Key}).Redact(reply.Choices[0].Message.Content), model, nil
 }
 
 // Management operations require separately provisioned credentials.

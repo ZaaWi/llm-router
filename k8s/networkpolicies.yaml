@@ -178,3 +178,34 @@ spec:
             matchLabels: {app.kubernetes.io/name: ollama}
       ports:
         - {port: 11434, protocol: TCP}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: backops}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: labops}
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: pi-mix}
+          podSelector:
+            matchLabels: {app: api-server}
+      ports: [{port: 8080, protocol: TCP}]
+    - to:
+        - ipBlock: {cidr: 10.43.0.1/32}
+        - ipBlock: {cidr: 192.168.10.189/32}
+      ports: [{protocol: TCP, port: 443}, {protocol: TCP, port: 6443}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ai-control-context
+  namespace: pi-mix
+spec:
+  podSelector:
+    matchLabels: {app: api-server}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: llm-router}
+          podSelector:
+            matchLabels: {app: ai-control}
+      ports: [{protocol: TCP, port: 8080}]

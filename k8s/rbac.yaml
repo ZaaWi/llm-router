@@ -3,3 +3,42 @@ kind: ServiceAccount
 metadata:
   name: opencode-bot
   namespace: llm-router
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ai-control
+  namespace: llm-router
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ai-control
+  namespace: llm-router
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [ai-provider-keys]
+    verbs: [get, patch]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [litellm-config, ai-opencode]
+    verbs: [get, patch]
+  - apiGroups: [apps]
+    resources: [deployments]
+    resourceNames: [litellm, opencode]
+    verbs: [patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ai-control
+  namespace: llm-router
+subjects:
+  - kind: ServiceAccount
+    name: ai-control
+    namespace: llm-router
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ai-control

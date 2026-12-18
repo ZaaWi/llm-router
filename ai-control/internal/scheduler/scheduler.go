@@ -7,30 +7,27 @@ import (
 	"fmt"
 	"log"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/robfig/cron/v3"
-	"github.com/zaawi/llm-router/ai-control/internal/config"
+
 	"github.com/zaawi/llm-router/ai-control/internal/db"
 	"github.com/zaawi/llm-router/ai-control/internal/litellm"
 	"github.com/zaawi/llm-router/ai-control/internal/opencode"
-	"github.com/zaawi/llm-router/ai-control/internal/transport"
 )
 
-var Aliases = []string{"local-private", "local-fast", "hybrid-general", "hybrid-general--fallback"}
 var Event = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,128}$`)
 var parser = cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)
 
 type Router struct {
 	Local, Gateway litellm.Client
 	Agent          opencode.Client
-	Free           []string
+	Token          string
 }
 
-func (r Router) Valid(t db.Task) bool {
+func Valid(t db.Task, models []db.Model) bool {
 	if strings.TrimSpace(t.Name) == "" || len(t.Name) > 128 || strings.TrimSpace(t.Prompt) == "" || t.Timeout < 1 || t.Timeout > 900 {
 		return false
 	}
@@ -48,34 +45,7 @@ func (r Router) Valid(t db.Task) bool {
 	if t.Runner != "chat" && t.Runner != "agent" {
 		return false
 	}
-	switch t.Class {
-	case "A":
-		return t.Runner == "chat" && local(t.Model)
-	case "B", "C":
-		return slices.Contains(Aliases, t.Model) || (t.Runner == "agent" && strings.HasPrefix(t.Model, "opencode/") && slices.Contains(r.Free, strings.TrimPrefix(t.Model, "opencode/")))
-	}
-	return false
-}
-
-func local(m string) bool { return m == "local-private" || m == "local-fast" }
-
-func (r Router) Execute(ctx context.Context, t db.Task) (string, string, error) {
-	if !r.Valid(t) {
-		return "", "", errors.New("task denied")
-	}
-	switch {
-	case t.Runner == "agent":
-		provider, model, ok := strings.Cut(t.Model, "/")
-		if !ok {
-			provider, model = "litellm", t.Model
-		}
-		text, err := r.Agent.Run(ctx, provider, model, t.Prompt)
-		return text, t.Model, err
-	case local(t.Model):
-		return r.Local.Chat(ctx, config.LocalModel, t.Prompt)
-	default:
-		return r.Gateway.Chat(ctx, t.Model, t.Prompt)
-	}
+	return allowed(t, models)
 }
 
 type Scheduler struct {
@@ -152,25 +122,21 @@ func (s *Scheduler) Run(ctx context.Context) {
 			s.mu.Unlock()
 			wg.Go(func() {
 				defer cancel()
-				output, model, err := s.Router.Execute(run, t)
+				output, model, trace, err := s.execute(run, t)
 				status := outcome(run, err)
 				var message string
 				switch status {
 				case "failed":
-					message = "Upstream request failed or returned no text."
-					var upstream transport.HTTPError
-					if errors.As(err, &upstream) {
-						message = upstream.Error()
-					}
+					message = err.Error()
 				case "timed_out":
 					message = fmt.Sprintf("Task deadline exceeded after %d seconds.", t.Timeout)
 				case "cancelled":
 					message = "Run cancelled."
 				}
-				log.Printf("run=%d runner=%s route=%s status=%s timeout_seconds=%d", id, t.Runner, t.Model, status, t.Timeout)
+				log.Printf("run=%d runner=%s status=%s timeout_seconds=%d", id, t.Runner, status, t.Timeout)
 				record, end := context.WithTimeout(context.Background(), 5*time.Second)
 				defer end()
-				if err := s.Store.Finish(record, id, status, output, model, message); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				if err := s.Store.Finish(record, id, status, output, model, message, trace); err != nil && !errors.Is(err, sql.ErrNoRows) {
 					log.Printf("run %d recording failed", id)
 				}
 				s.mu.Lock()

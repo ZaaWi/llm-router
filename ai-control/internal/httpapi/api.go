@@ -12,9 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/zaawi/llm-router/ai-control/internal/db"
-	"github.com/zaawi/llm-router/ai-control/internal/opencode"
-	"github.com/zaawi/llm-router/ai-control/internal/providers"
 	"github.com/zaawi/llm-router/ai-control/internal/scheduler"
 )
 
@@ -51,43 +48,13 @@ func withID(f func(http.ResponseWriter, *http.Request, int64)) http.HandlerFunc 
 
 func New(token string, s *scheduler.Scheduler) http.Handler {
 	mux := http.NewServeMux()
-	models := func(w http.ResponseWriter, r *http.Request) {
-		aliases, err := s.Store.SeededAliases(r.Context(), scheduler.Aliases)
-		reply(w, 200, map[string]any{"aliases": aliases, "native_free": s.Router.Free}, err)
-	}
-	mux.HandleFunc("GET /v1/models", models)
-	mux.HandleFunc("GET /v1/opencode.json", func(w http.ResponseWriter, r *http.Request) {
-		reply(w, 200, opencode.Generate(scheduler.Aliases, s.Router.Free), nil)
-	})
+	plane(mux, s)
 	mux.HandleFunc("GET /v1/opencode/health", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, 200, true, s.Router.Agent.Health(r.Context()))
-	})
-	mux.HandleFunc("POST /v1/providers/{provider}/validate", func(w http.ResponseWriter, r *http.Request) {
-		var in struct {
-			Key string `json:"key"`
-		}
-		if !decode(w, r, &in) || in.Key == "" {
-			w.WriteHeader(400)
-			return
-		}
-		if providers.Validate(r.Context(), r.PathValue("provider"), in.Key) != nil {
-			w.WriteHeader(422)
-			return
-		}
-		reply(w, 200, true, nil)
 	})
 	mux.HandleFunc("GET /v1/tasks", func(w http.ResponseWriter, r *http.Request) {
 		list, err := s.Store.Tasks(r.Context(), false)
 		reply(w, 200, list, err)
-	})
-	mux.HandleFunc("POST /v1/tasks", func(w http.ResponseWriter, r *http.Request) {
-		var t db.Task
-		if !decode(w, r, &t) || t.ID != 0 || !s.Router.Valid(t) {
-			w.WriteHeader(400)
-			return
-		}
-		id, err := s.Store.Create(r.Context(), t)
-		reply(w, 201, map[string]int64{"id": id}, err)
 	})
 	mux.HandleFunc("DELETE /v1/tasks/{id}", withID(func(w http.ResponseWriter, r *http.Request, id int64) {
 		reply(w, 200, true, s.Store.Disable(r.Context(), id))
@@ -142,8 +109,8 @@ func New(token string, s *scheduler.Scheduler) http.Handler {
 			case "/readyz":
 				ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 				defer cancel()
-				aliases, err := s.Store.SeededAliases(ctx, scheduler.Aliases)
-				if err != nil || len(aliases) != len(scheduler.Aliases) {
+				err := s.Store.PingContext(ctx)
+				if err != nil {
 					w.WriteHeader(http.StatusServiceUnavailable)
 					return
 				}

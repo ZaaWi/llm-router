@@ -2,6 +2,8 @@ package opencode
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"regexp"
 	"time"
 
@@ -10,8 +12,9 @@ import (
 )
 
 type Client struct {
-	Base string
-	Auth transport.Auth
+	Usage func(int64, int64)
+	Base  string
+	Auth  transport.Auth
 }
 
 func (c Client) Health(ctx context.Context) error {
@@ -26,12 +29,24 @@ var sessionID = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
 func (c Client) Run(ctx context.Context, provider, model, prompt string) (string, error) {
 	var s struct{ ID string }
-	if c.Auth.Do(ctx, "POST", c.Base+"/session", struct{}{}, &s) != nil || !sessionID.MatchString(s.ID) {
+	if err := c.Auth.Do(ctx, "POST", c.Base+"/session", struct{}{}, &s); err != nil {
+		return "", err
+	}
+	if !sessionID.MatchString(s.ID) {
 		return "", transport.ErrUpstream
 	}
 	base := c.Base + "/session/" + s.ID
 	var reply struct {
-		Info  struct{ Error any }
+		Info struct {
+			Tokens *struct{ Input, Output int64 }
+			Error  *struct {
+				Name string
+				Data struct {
+					Message    string
+					StatusCode int
+				}
+			}
+		}
 		Parts []struct{ Type, Text string }
 	}
 	err := c.Auth.Do(ctx, "POST", base+"/message", map[string]any{
@@ -44,8 +59,15 @@ func (c Client) Run(ctx context.Context, provider, model, prompt string) (string
 		_ = c.Auth.Do(abort, "POST", base+"/abort", nil, nil)
 		return "", err
 	}
-	if reply.Info.Error != nil {
-		return "", transport.ErrUpstream
+	if t := reply.Info.Tokens; t != nil && c.Usage != nil {
+		c.Usage(t.Input, t.Output)
+	}
+	if e := reply.Info.Error; e != nil {
+		msg := c.Auth.Redact(e.Name + " " + e.Data.Message)
+		if e.Data.StatusCode != 0 {
+			return "", fmt.Errorf("%w %s", transport.HTTPError(e.Data.StatusCode), msg)
+		}
+		return "", errors.New(msg)
 	}
 	var text string
 	for _, p := range reply.Parts {
@@ -56,7 +78,7 @@ func (c Client) Run(ctx context.Context, provider, model, prompt string) (string
 	if text == "" {
 		return "", transport.ErrUpstream
 	}
-	return text, nil
+	return c.Auth.Redact(text), nil
 }
 
 func Generate(aliases, free []string) map[string]any {
@@ -65,7 +87,7 @@ func Generate(aliases, free []string) map[string]any {
 		models[name] = map[string]string{"name": name}
 	}
 	providers := map[string]any{
-		"litellm": map[string]any{
+		"gateway": map[string]any{
 			"npm":  "@ai-sdk/openai-compatible",
 			"name": "LiteLLM",
 			"options": map[string]string{
@@ -75,16 +97,21 @@ func Generate(aliases, free []string) map[string]any {
 			"models": models,
 		},
 	}
-	enabled := []string{"litellm"}
+	enabled := []string{"gateway"}
 	if len(free) > 0 {
 		providers["opencode"] = map[string]any{"whitelist": free}
 		enabled = append(enabled, "opencode")
 	}
-	return map[string]any{
-		"$schema":           "https://opencode.ai/config.json",
-		"enabled_providers": enabled,
-		"provider":          providers,
-		"model":             "litellm/local-private",
-		"small_model":       "litellm/local-fast",
+	result := map[string]any{"$schema": "https://opencode.ai/config.json", "enabled_providers": enabled, "provider": providers}
+	if len(aliases) > 0 {
+		preferred := aliases[0]
+		for _, alias := range aliases {
+			if alias == "local-fast" {
+				preferred = alias
+			}
+		}
+		result["model"] = "gateway/" + preferred
+		result["small_model"] = "gateway/" + preferred
 	}
+	return result
 }

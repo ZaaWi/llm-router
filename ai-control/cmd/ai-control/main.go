@@ -15,6 +15,7 @@ import (
 	"github.com/zaawi/llm-router/ai-control/internal/httpapi"
 	"github.com/zaawi/llm-router/ai-control/internal/litellm"
 	"github.com/zaawi/llm-router/ai-control/internal/opencode"
+	"github.com/zaawi/llm-router/ai-control/internal/runtimecfg"
 	"github.com/zaawi/llm-router/ai-control/internal/scheduler"
 	"github.com/zaawi/llm-router/ai-control/internal/transport"
 )
@@ -46,6 +47,11 @@ func main() {
 	if _, err = pool.ExecContext(initCtx, "UPDATE ai_task_runs SET status='interrupted',finished_at=now() WHERE status='running'"); err != nil {
 		log.Fatal("run recovery failed")
 	}
+	if os.Getenv("KUBERNETES_SERVICE_HOST") != "" {
+		if runtimecfg.Bootstrap(initCtx, store) != nil {
+			log.Fatal("runtime bootstrap failed")
+		}
+	}
 	stop()
 	s := &scheduler.Scheduler{
 		Store: store,
@@ -53,7 +59,7 @@ func main() {
 			Local:   litellm.Client{Base: config.Local},
 			Gateway: litellm.Client{Base: config.Gateway, Key: c.Inference},
 			Agent:   opencode.Client{Base: config.Agent, Auth: transport.Auth{User: c.Username, Password: c.Password}},
-			Free:    c.Free,
+			Token:   c.Token,
 		},
 	}
 	server := http.Server{

@@ -3,10 +3,11 @@ package scheduler
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,12 +15,24 @@ import (
 	"github.com/zaawi/llm-router/ai-control/internal/litellm"
 )
 
+var Aliases = []string{"local-private", "local-fast", "hybrid-general", "hybrid-general--fallback"}
+
 func sample() db.Task {
 	return db.Task{Name: "daily", Class: "A", Model: "local-private", Runner: "chat", Timeout: 5, Prompt: "summarize"}
 }
 
 func TestPolicy(t *testing.T) {
-	r := Router{Free: []string{"demo-free"}}
+	models := []db.Model{}
+	for _, id := range Aliases {
+		m := db.Model{Alias: id, Enabled: true, Class: "B", Runtime: "litellm", Provider: "openrouter"}
+		if strings.HasPrefix(id, "local") {
+			m.Class = "A"
+			m.Runtime = "ollama"
+			m.Provider = "ollama"
+		}
+		models = append(models, m)
+	}
+	models = append(models, db.Model{Alias: "opencode/demo-free", Class: "B", Runtime: "opencode", Provider: "opencode", Enabled: true})
 	for _, tc := range []struct {
 		class, runner, model string
 		ok                   bool
@@ -33,14 +46,14 @@ func TestPolicy(t *testing.T) {
 	} {
 		task := sample()
 		task.Class, task.Runner, task.Model = tc.class, tc.runner, tc.model
-		if r.Valid(task) != tc.ok {
+		if Valid(task, models) != tc.ok {
 			t.Errorf("unexpected policy for %+v", tc)
 		}
 	}
 	for _, expr := range []string{"* *", "@every 1s", "TZ=UTC", "0 0 40 * *"} {
 		task := sample()
 		task.Cron = expr
-		if r.Valid(task) {
+		if Valid(task, models) {
 			t.Errorf("accepted %q", expr)
 		}
 	}
@@ -72,9 +85,9 @@ func TestPostgresScheduler(t *testing.T) {
 	for range 2 {
 		check(store.Migrate(ctx, nil))
 	}
-	aliases, err := store.SeededAliases(ctx, Aliases)
+	models, err := store.Models(ctx)
 	check(err)
-	if !slices.Equal(aliases, Aliases) {
+	if len(models) != len(Aliases) {
 		t.Fatal("unexpected model aliases")
 	}
 	var count int
@@ -179,5 +192,100 @@ func TestPostgresScheduler(t *testing.T) {
 		if r.Output != nil {
 			t.Error("output in summary")
 		}
+	}
+}
+
+func TestExplicitFallback(t *testing.T) {
+	dsn := os.Getenv("AI_CONTROL_TEST_DSN")
+	if dsn == "" {
+		t.Skip("needs disposable PostgreSQL")
+	}
+	pool, e := sql.Open("pgx", dsn)
+	if e != nil {
+		t.Fatal("database")
+	}
+	defer pool.Close()
+	pool.SetMaxOpenConns(1)
+	ctx := t.Context()
+	store := db.Store{DB: pool}
+	if _, e = pool.ExecContext(ctx, "CREATE SCHEMA plane_test;SET search_path TO plane_test"); e != nil {
+		t.Fatal("schema")
+	}
+	defer pool.ExecContext(context.Background(), "DROP SCHEMA plane_test CASCADE")
+	if store.Migrate(ctx, []string{"big-pickle"}) != nil || store.Migrate(ctx, nil) != nil {
+		t.Fatal("migration")
+	}
+	m := db.Model{Alias: "primary", Runtime: "litellm", Provider: "openrouter", Class: "B", Upstream: "example/model", Timeout: 5, Enabled: true}
+	if store.Change(ctx, "POST", m) != nil {
+		t.Fatal("create model")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Model string }
+		json.NewDecoder(r.Body).Decode(&req)
+		if req.Model == "primary" || req.Model == "primary--direct" {
+			w.WriteHeader(429)
+			w.Write([]byte(`{"error":{"message":"rate limited"}}`))
+			return
+		}
+		w.Write([]byte(`{"usage":{"prompt_tokens":19,"completion_tokens":3},"choices":[{"message":{"content":"done"}}]}`))
+	}))
+	defer srv.Close()
+	s := Scheduler{Store: store, Router: Router{Local: litellm.Client{Base: srv.URL}, Gateway: litellm.Client{Base: srv.URL}}}
+	task := sample()
+	task.Model = m.Alias
+	task.Class = "B"
+	task.Delivery = "history"
+	_, used, v, e := s.execute(ctx, task)
+	if e == nil || v.Triggered || used != m.Alias || !strings.Contains(e.Error(), "rate limited") {
+		t.Fatal("missing original provider error")
+	}
+	local := "local-private"
+	m.Fallback = &local
+	if store.Change(ctx, "PUT", m) != nil {
+		t.Fatal("update")
+	}
+	id, e := store.Create(ctx, task)
+	if e != nil {
+		t.Fatal("task")
+	}
+	task.ID = id
+	if store.Update(ctx, task) != nil {
+		t.Fatal("edit task")
+	}
+	if _, e = store.Enqueue(ctx, id, "", nil); e != nil {
+		t.Fatal("enqueue")
+	}
+	rid, claimed, e := store.Claim(ctx)
+	if e != nil {
+		t.Fatal("claim")
+	}
+	out, used, v, e := s.execute(ctx, claimed)
+	if e != nil || out != "done" || used != local || !v.Triggered || v.Reason == nil || !strings.Contains(*v.Reason, "429") {
+		t.Fatal("explicit fallback")
+	}
+	if store.Finish(ctx, rid, "succeeded", out, used, "", v) != nil {
+		t.Fatal("finish")
+	}
+	runs, e := store.Runs(ctx, rid)
+	if e != nil || len(runs) != 1 || *runs[0].Requested != "primary" || *runs[0].Model != local || *runs[0].In != 19 || *runs[0].Out != 3 || !runs[0].Triggered {
+		t.Fatal("incorrect trace")
+	}
+}
+func TestIsolation(t *testing.T) {
+	task := sample()
+	cloud := "cloud"
+	local := db.Model{Alias: task.Model, Runtime: "ollama", Provider: "ollama", Class: "A", Enabled: true, Fallback: &cloud}
+	remote := db.Model{Alias: cloud, Runtime: "litellm", Provider: "openrouter", Class: "B", Enabled: true}
+	if Valid(task, []db.Model{local, remote}) {
+		t.Fatal("Class A cloud fallback")
+	}
+	remote.Class = "A"
+	if Valid(task, []db.Model{local, remote}) {
+		t.Fatal("mislabeled provider")
+	}
+	local.Fallback = nil
+	task.Runner = "agent"
+	if Valid(task, []db.Model{local}) {
+		t.Fatal("Class A agent")
 	}
 }

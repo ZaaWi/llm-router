@@ -15,7 +15,8 @@ spec:
         app: ai-control
         app.kubernetes.io/part-of: llm-router
     spec:
-      automountServiceAccountToken: false
+      serviceAccountName: ai-control
+      automountServiceAccountToken: true
       nodeSelector:
         kubernetes.io/hostname: vaio-server
       securityContext:
@@ -49,6 +50,12 @@ spec:
             requests: {cpu: 25m, memory: 32Mi}
             limits: {cpu: 500m, memory: 192Mi}
           env:
+            - name: OPENROUTER_API_KEY
+              valueFrom:
+                secretKeyRef: {name: litellm-keys, key: OPENROUTER_API_KEY, optional: true}
+            - name: NVIDIA_NIM_API_KEY
+              valueFrom:
+                secretKeyRef: {name: litellm-keys, key: NVIDIA_NIM_API_KEY, optional: true}
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef: {name: ai-control-db-credentials, key: DATABASE_URL}
@@ -65,7 +72,7 @@ spec:
               valueFrom:
                 secretKeyRef: {name: opencode-server, key: OPENCODE_SERVER_PASSWORD}
             - name: OPENCODE_FREE_MODELS
-              value: ""
+              value: "big-pickle"
 ---
 apiVersion: v1
 kind: Service

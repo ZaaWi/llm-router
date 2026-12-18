@@ -37,6 +37,8 @@ spec:
           image: ollama/ollama@sha256:0c0a83210471fb50226bcdc2d6611d20ab13ae87e024cc304c94a6a5765c5e65
           imagePullPolicy: IfNotPresent
           env:
+            - name: OLLAMA_NO_CLOUD
+              value: "1"
             - name: OLLAMA_HOST
               value: 0.0.0.0:11434
             # Keep the server available but release model memory after inactivity.

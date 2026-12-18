@@ -1,0 +1,100 @@
+package sources
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"github.com/zaawi/llm-router/ai-control/internal/db"
+	"github.com/zaawi/llm-router/ai-control/internal/transport"
+	"regexp"
+	"time"
+)
+
+type ContextSource interface {
+	ID() string
+	Name() string
+	Description() string
+	DataClass() string
+	Fetch(context.Context, map[string]string) (string, error)
+}
+type source struct {
+	id, name, description, class, base string
+	paths                              []string
+}
+
+func (s source) ID() string          { return s.id }
+func (s source) Name() string        { return s.name }
+func (s source) Description() string { return s.description }
+func (s source) DataClass() string   { return s.class }
+
+const Lab = "http://labops.backops.svc.cluster.local:8080/api"
+const mix = "http://api-server.pi-mix.svc.cluster.local:8080/api"
+
+var Registry = map[string]ContextSource{}
+
+func init() {
+	for _, s := range []source{
+		{"labops.cluster_summary", "Cluster summary", "LabOps service health", "B", Lab, []string{"/status/summary"}},
+		{"labops.watchdog_alerts", "Watchdog alerts", "Current LabOps alerts", "B", Lab, []string{"/alerts"}},
+		{"pimix.cudy_status", "Cudy status", "Router telemetry and usage", "B", mix, []string{"/cudy/usage", "/state"}},
+		{"pimix.sensors", "Sensors", "DHT11 and LDR readings", "B", mix, []string{"/state"}},
+	} {
+		Registry[s.id] = s
+	}
+}
+
+var sensitive = regexp.MustCompile("(?i)secret|token|key|auth|cookie|password|passwd|credential|session|private|signature|dsn|connection.string")
+
+func scrub(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, val := range x {
+			if sensitive.MatchString(k) || db.Clean(k) != k {
+				delete(x, k)
+			} else {
+				x[k] = scrub(val)
+			}
+		}
+	case []any:
+		for i, val := range x {
+			x[i] = scrub(val)
+		}
+	case string:
+		return db.Clean(x)
+	}
+	return v
+}
+func (s source) Fetch(ctx context.Context, _ map[string]string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	snapshot := map[string]any{}
+	for _, path := range s.paths {
+		var data any
+		if err := (transport.Auth{}).Do(ctx, "GET", s.base+path, nil, &data); err != nil {
+			return "", err
+		}
+		if path == "/state" {
+			state, _ := data.(map[string]any)
+			keys := []string{"cudy"}
+			if s.id == "pimix.sensors" {
+				keys = []string{"dht11", "ldr"}
+			}
+			selected := map[string]any{}
+			for _, key := range keys {
+				if state[key] != nil {
+					selected[key] = state[key]
+				}
+			}
+			if len(selected) == 0 {
+				return "", errors.New("no telemetry available")
+			}
+			data = selected
+		}
+		snapshot[path] = scrub(data)
+	}
+	b, e := json.Marshal(snapshot)
+	if len(b) > 32768 {
+		return "", errors.New("snapshot exceeds 32 KiB")
+	}
+	return string(b), e
+}

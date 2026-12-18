@@ -54,18 +54,44 @@ spec:
                 secretKeyRef:
                   name: litellm-db-credentials
                   key: DATABASE_URL
+            - name: LITELLM_INFERENCE_KEY
+              valueFrom:
+                secretKeyRef: {name: ai-control, key: LITELLM_INFERENCE_KEY}
             - name: OPENROUTER_API_KEY
               valueFrom:
-                secretKeyRef:
-                  name: litellm-keys
-                  key: OPENROUTER_API_KEY
-                  optional: true
+                secretKeyRef: {name: ai-provider-keys, key: OPENROUTER_API_KEY, optional: true}
             - name: NVIDIA_NIM_API_KEY
               valueFrom:
-                secretKeyRef:
-                  name: litellm-keys
-                  key: NVIDIA_NIM_API_KEY
-                  optional: true
+                secretKeyRef: {name: ai-provider-keys, key: NVIDIA_NIM_API_KEY, optional: true}
+          lifecycle:
+            postStart:
+              exec:
+                command:
+                  - python
+                  - -c
+                  - |
+                    import json, os, time, urllib.request, yaml
+                    with open("/app/config.yaml") as f:
+                        config = yaml.safe_load(f)
+                    names = [m["model_name"] for m in config["model_list"]]
+                    # An empty models array means unrestricted access in LiteLLM.
+                    payload = {"key": os.environ["LITELLM_INFERENCE_KEY"],
+                               "models": names or ["__disabled__"],
+                               "allowed_routes": ["llm_api_routes"]}
+                    req = urllib.request.Request("http://127.0.0.1:4000/key/update",
+                        data=json.dumps(payload).encode(),
+                        headers={"Content-Type": "application/json",
+                                 "Authorization": "Bearer " + os.environ["LITELLM_MASTER_KEY"]})
+                    for attempt in range(90):
+                        try:
+                            with urllib.request.urlopen(req, timeout=4) as result:
+                                if result.status == 200:
+                                    break
+                        except Exception:
+                            pass
+                        time.sleep(2)
+                    else:
+                        raise SystemExit("Inference key scope reconciliation failed")
           volumeMounts:
             - name: config
               mountPath: /app/config.yaml
