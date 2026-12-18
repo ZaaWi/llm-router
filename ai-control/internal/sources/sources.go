@@ -73,6 +73,41 @@ func (s source) Fetch(ctx context.Context, _ map[string]string) (string, error) 
 		if err := (transport.Auth{}).Do(ctx, "GET", s.base+path, nil, &data); err != nil {
 			return "", err
 		}
+		if path == "/alerts" {
+			payload, _ := data.(map[string]any)
+			alerts, ok := payload["alerts"].([]any)
+			if !ok {
+				return "", errors.New("invalid alerts snapshot")
+			}
+			// LabOps appends events oldest first. Exclude client inventories and policy.
+			recent := []map[string]any{}
+			remaining := 16 << 10
+			for i := len(alerts) - 1; i >= 0; i-- {
+				event, ok := alerts[i].(map[string]any)
+				if !ok {
+					return "", errors.New("invalid watchdog event")
+				}
+				row := map[string]any{}
+				for _, field := range []string{"timestamp", "rule_name", "severity", "subject", "summary", "message"} {
+					if v, ok := event[field]; ok {
+						row[field] = v
+					}
+				}
+				encoded, err := json.Marshal(row)
+				if err != nil {
+					return "", err
+				}
+				remaining -= len(encoded) + 1
+				if remaining < 0 {
+					break
+				}
+				recent = append(recent, row)
+			}
+			if len(alerts) > 0 && len(recent) == 0 {
+				return "", errors.New("latest alert exceeds context budget")
+			}
+			data = map[string]any{"latest_first": recent, "omitted": len(alerts) - len(recent), "sampled_at": payload["sampled_at"]}
+		}
 		if path == "/state" {
 			state, _ := data.(map[string]any)
 			keys := []string{"cudy"}

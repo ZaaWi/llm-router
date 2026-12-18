@@ -25,3 +25,20 @@ func TestSensorBoundary(t *testing.T) {
 		t.Fatal("unsafe context")
 	}
 }
+
+func TestWatchdogHistory(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		alerts := []any{}
+		for i := 0; i < 100; i++ {
+			alerts = append(alerts, map[string]any{"timestamp": i, "summary": strings.Repeat("x", 1000)})
+		}
+		json.NewEncoder(w).Encode(map[string]any{"clients": "unrelated", "alerts": alerts})
+	}))
+	defer srv.Close()
+	s := Registry["labops.watchdog_alerts"].(source)
+	s.base = srv.URL
+	data, err := s.Fetch(t.Context(), nil)
+	if err != nil || len(data) > 32768 || !json.Valid([]byte(data)) || strings.Contains(data, "unrelated") || !strings.Contains(data, `"timestamp":99`) || strings.Contains(data, `"omitted":0`) {
+		t.Fatal("watchdog snapshot did not retain bounded recent history")
+	}
+}

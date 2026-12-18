@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"encoding/json"
+	"errors"
 )
 
 type Model struct {
@@ -26,7 +27,7 @@ func (s Store) Models(ctx context.Context) ([]Model, error) {
 	list := []Model{}
 	for rows.Next() {
 		var m Model
-		if e = rows.Scan(&m); e != nil {
+		if e = rows.Scan(jsonColumn{&m}); e != nil {
 			return nil, e
 		}
 		list = append(list, m)
@@ -63,4 +64,18 @@ type Trace struct {
 	Out       *int64   `json:"tokens_out"`
 	Provider  string   `json:"-"`
 	Initial   string   `json:"-"`
+}
+
+// pgx through database/sql returns JSON bytes on Go 1.26.
+type jsonColumn struct{ dest any }
+
+func (c jsonColumn) Scan(src any) error {
+	switch v := src.(type) {
+	case []byte:
+		return json.Unmarshal(v, c.dest)
+	case string:
+		return json.Unmarshal([]byte(v), c.dest)
+	default:
+		return errors.New("invalid JSON column")
+	}
 }

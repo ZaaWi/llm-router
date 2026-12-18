@@ -99,7 +99,7 @@ func (s Store) Tasks(ctx context.Context, scheduled bool) ([]Task, error) {
 	list := []Task{}
 	for rows.Next() {
 		var t Task
-		if err := rows.Scan(&t.ID, &t.Name, &t.Class, &t.Model, &t.Runner, &t.Cron, &t.Event, &t.Timeout, &t.Prompt, &t.Sources, &t.Delivery, &t.Mode); err != nil {
+		if err := rows.Scan(&t.ID, &t.Name, &t.Class, &t.Model, &t.Runner, &t.Cron, &t.Event, &t.Timeout, &t.Prompt, jsonColumn{&t.Sources}, &t.Delivery, &t.Mode); err != nil {
 			return nil, err
 		}
 		list = append(list, t)
@@ -142,7 +142,7 @@ func (s Store) Claim(ctx context.Context) (int64, Task, error) {
 	err := s.QueryRowContext(ctx, `UPDATE ai_task_runs r SET status='running',started_at=now(),requested_model=t.model,model_used=t.model
 FROM ai_tasks t WHERE t.id=r.task_id AND r.id=(
  SELECT id FROM ai_task_runs WHERE status='queued' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
-RETURNING r.id,t.id,t.name,t.class,t.model,t.execution_mode,t.prompt,t.cron,t.event,t.timeout_seconds,t.context_sources,t.delivery`).Scan(&id, &t.ID, &t.Name, &t.Class, &t.Model, &t.Runner, &t.Prompt, &t.Cron, &t.Event, &t.Timeout, &t.Sources, &t.Delivery)
+RETURNING r.id,t.id,t.name,t.class,t.model,t.execution_mode,t.prompt,t.cron,t.event,t.timeout_seconds,t.context_sources,t.delivery`).Scan(&id, &t.ID, &t.Name, &t.Class, &t.Model, &t.Runner, &t.Prompt, &t.Cron, &t.Event, &t.Timeout, jsonColumn{&t.Sources}, &t.Delivery)
 	return id, t, err
 }
 
@@ -179,7 +179,7 @@ FROM ai_task_runs WHERE $1::bigint=0 OR id=$1 ORDER BY id DESC LIMIT 100`, id, f
 	list := []Run{}
 	for rows.Next() {
 		var r Run
-		if err := rows.Scan(&r.ID, &r.TaskID, &r.Trigger, &r.Status, &r.Created, &r.Started, &r.Finished, &r.Output, &r.Error, &r.Duration, &r.Model, &r.Requested, &r.Triggered, &r.Reason, &r.Sources, &r.In, &r.Out); err != nil {
+		if err := rows.Scan(&r.ID, &r.TaskID, &r.Trigger, &r.Status, &r.Created, &r.Started, &r.Finished, &r.Output, &r.Error, &r.Duration, &r.Model, &r.Requested, &r.Triggered, &r.Reason, jsonColumn{&r.Sources}, &r.In, &r.Out); err != nil {
 			return nil, err
 		}
 		list = append(list, r)
