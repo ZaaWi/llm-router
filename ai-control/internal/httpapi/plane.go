@@ -9,6 +9,7 @@ import (
 	"github.com/zaawi/llm-router/ai-control/internal/sources"
 	"github.com/zaawi/llm-router/ai-control/internal/transport"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -60,7 +61,7 @@ func plane(mux *http.ServeMux, s *scheduler.Scheduler) {
 		}
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/pins"):
-			if providers.Env[id] == "" {
+			if providers.Env[id] == "" && id != "opencode" {
 				w.WriteHeader(404)
 				return
 			}
@@ -69,11 +70,38 @@ func plane(mux *http.ServeMux, s *scheduler.Scheduler) {
 					Model  string
 					Pinned bool
 				}
-				if !decode(w, r, &in) || !db.ValidID(in.Model) {
+				if !decode(w, r, &in) || !db.ValidID(in.Model) || id == "opencode" && !db.NativeModel(in.Model) {
 					failure(w, 400, "invalid model")
 					return
 				}
-				reply(w, 200, true, s.Store.Pin(ctx, id, in.Model, in.Pinned))
+				if id != "opencode" {
+					reply(w, 200, true, s.Store.Pin(ctx, id, in.Model, in.Pinned))
+					return
+				}
+				rows, err := s.Store.Models(ctx)
+				if err != nil {
+					reply(w, 0, nil, err)
+					return
+				}
+				for _, m := range rows {
+					if !in.Pinned && m.Enabled && m.Runtime == id && m.Upstream == in.Model {
+						failure(w, 409, "Disable the routing aliases for this model first.")
+						return
+					}
+				}
+				if err = s.Store.Pin(ctx, id, in.Model, in.Pinned); err != nil {
+					reply(w, 0, nil, err)
+					return
+				}
+				free, err := s.Store.Pins(ctx, id)
+				if err == nil {
+					err = runtimecfg.ApplyOpenCode(ctx, rows, free)
+				}
+				if err != nil {
+					failure(w, 503, "Model access saved but OpenCode reconciliation failed. Re-save to retry.")
+					return
+				}
+				reply(w, 200, true, nil)
 				return
 			}
 			list, e := s.Store.Pins(ctx, id)
@@ -165,20 +193,21 @@ func plane(mux *http.ServeMux, s *scheduler.Scheduler) {
 			reply(w, 0, nil, e)
 			return
 		}
+		free, e := s.Store.Pins(ctx, "opencode")
+		if e != nil {
+			reply(w, 0, nil, e)
+			return
+		}
 		if r.Method == "GET" {
 			if strings.HasSuffix(r.URL.Path, ".json") {
-				_, o := runtimecfg.Render(rows)
+				_, o := runtimecfg.Render(rows, free)
 				reply(w, 200, o, nil)
 				return
 			}
-			aliases, free := []string{}, []string{}
+			aliases := []string{}
 			for _, m := range rows {
-				if m.Enabled {
-					if m.Runtime == "opencode" {
-						free = append(free, m.Upstream)
-					} else {
-						aliases = append(aliases, m.Alias)
-					}
+				if m.Enabled && m.Runtime != "opencode" {
+					aliases = append(aliases, m.Alias)
 				}
 			}
 			reply(w, 200, map[string]any{"aliases": aliases, "native_free": free, "models": rows}, nil)
@@ -192,6 +221,10 @@ func plane(mux *http.ServeMux, s *scheduler.Scheduler) {
 		}
 		if !scheduler.Event.MatchString(m.Alias) && !(strings.HasPrefix(m.Alias, "opencode/") && scheduler.Event.MatchString(strings.TrimPrefix(m.Alias, "opencode/")) && (m.Runtime == "opencode" || r.Method == "DELETE")) {
 			failure(w, 400, "invalid alias")
+			return
+		}
+		if r.Method != "DELETE" && m.Enabled && m.Runtime == "opencode" && !slices.Contains(free, m.Upstream) {
+			failure(w, 409, "Enable this model in the OpenCode connector first.")
 			return
 		}
 		if m.Profile != "" {
@@ -211,7 +244,7 @@ func plane(mux *http.ServeMux, s *scheduler.Scheduler) {
 		}
 		next, e := s.Store.Models(ctx)
 		if e == nil {
-			e = runtimecfg.Apply(ctx, next)
+			e = runtimecfg.Apply(ctx, next, free)
 		}
 		if e != nil {
 			failure(w, 503, "Alias saved but runtime reconciliation failed. Re-save to retry.")

@@ -235,6 +235,20 @@ func TestExplicitFallback(t *testing.T) {
 	if store.Migrate(ctx, []string{"big-pickle"}) != nil || store.Migrate(ctx, nil) != nil {
 		t.Fatal("migration")
 	}
+	pins, e := store.Pins(ctx, "opencode")
+	if e != nil || len(pins) != 1 || pins[0] != "big-pickle" {
+		t.Fatal("native model was not enabled")
+	}
+	rows, e := store.Models(ctx)
+	if e != nil || Lookup(rows, "opencode/big-pickle").Alias != "" {
+		t.Fatal("enabling the native model created an alias")
+	}
+	if store.Pin(ctx, "opencode", "big-pickle", false) != nil || store.Migrate(ctx, []string{"big-pickle"}) != nil {
+		t.Fatal("disable and remigrate")
+	}
+	if pins, e := store.Pins(ctx, "opencode"); e != nil || len(pins) != 0 {
+		t.Fatal("migration re-enabled an unpinned model")
+	}
 	m := db.Model{Alias: "primary", Runtime: "litellm", Provider: "openrouter", Class: "B", Upstream: "example/model", Timeout: 5, Enabled: true}
 	if store.Change(ctx, "POST", m) != nil {
 		t.Fatal("create model")
@@ -289,6 +303,28 @@ func TestExplicitFallback(t *testing.T) {
 	runs, e := store.Runs(ctx, rid)
 	if e != nil || len(runs) != 1 || *runs[0].Requested != "primary" || *runs[0].Model != local || *runs[0].In != 19 || *runs[0].Out != 3 || !runs[0].Triggered {
 		t.Fatal("incorrect trace")
+	}
+	if _, e = store.Enqueue(ctx, id, "", nil); e != nil {
+		t.Fatal("enqueue diagnostic run")
+	}
+	rid, _, e = store.Claim(ctx)
+	if e != nil {
+		t.Fatal("claim diagnostic run")
+	}
+	event := db.OpenCodeEvent{Type: "message.part.updated", Status: "denied", Tool: "read", Permission: "external_directory", Target: "/etc/…"}
+	trace := db.Trace{OpenCodeSession: "ses_test", OpenCodeEvent: &event}
+	message := "OpenCode tool blocked: read · external_directory"
+	if e = store.Finish(ctx, rid, "failed", "", used, message, trace); e != nil {
+		t.Fatal("finish diagnostic run")
+	}
+	runs, e = store.Runs(ctx, rid)
+	if e != nil || len(runs) != 1 {
+		t.Fatal("diagnostic history missing")
+	}
+	run := runs[0]
+	if run.OpenCodeSession != trace.OpenCodeSession || run.OpenCodeEvent == nil || *run.OpenCodeEvent != event ||
+		run.Error == nil || *run.Error != message {
+		t.Fatal("diagnostic trace did not round-trip")
 	}
 }
 func TestIsolation(t *testing.T) {

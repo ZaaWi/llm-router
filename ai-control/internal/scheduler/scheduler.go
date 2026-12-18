@@ -136,6 +136,11 @@ func (s *Scheduler) Run(ctx context.Context) {
 				case "cancelled":
 					message = "Run cancelled."
 				}
+				if status == "failed" || status == "timed_out" {
+					if details := opencode.Describe(trace.OpenCodeEvent); details != "" {
+						message += "\n" + details
+					}
+				}
 				log.Printf("run=%d runner=%s status=%s timeout_seconds=%d", id, t.Runner, status, t.Timeout)
 				record, end := context.WithTimeout(context.Background(), 5*time.Second)
 				defer end()

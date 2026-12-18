@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	_ "embed"
+	"encoding/json"
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -17,6 +18,9 @@ var runResults string
 
 //go:embed 003_plane.sql
 var plane string
+
+//go:embed 004_opencode.sql
+var opencodeSchema string
 
 type Store struct{ *sql.DB }
 
@@ -57,24 +61,32 @@ func (s Store) Migrate(ctx context.Context, free []string) error {
 		return err
 	}
 	defer tx.Rollback()
-	var fresh, firstPlane bool
+	var fresh, firstNative bool
 	if err = tx.QueryRowContext(ctx, "SELECT to_regclass('ai_models') IS NULL").Scan(&fresh); err != nil {
 		return err
 	}
-	if err = tx.QueryRowContext(ctx, "SELECT to_regclass('ai_verified') IS NULL").Scan(&firstPlane); err != nil {
+	if err = tx.QueryRowContext(ctx, "SELECT to_regclass('ai_opencode_models') IS NULL").Scan(&firstNative); err != nil {
 		return err
 	}
-	script := runResults + "\n" + plane
+	script := runResults + "\n" + plane + "\n" + opencodeSchema
 	if fresh {
 		script = schema + "\n" + script
 	}
 	if _, err = tx.ExecContext(ctx, script); err != nil {
 		return err
 	}
-	if firstPlane {
-		for _, model := range free {
-			if _, err = tx.ExecContext(ctx, "INSERT INTO ai_models(alias,provider,runtime,upstream_model,data_class) VALUES('opencode/'||$1,'opencode','opencode',$1,'B') ON CONFLICT DO NOTHING", model); err != nil {
-				return err
+	if firstNative {
+		if _, err = tx.ExecContext(ctx, "INSERT INTO ai_opencode_models SELECT DISTINCT upstream_model FROM ai_models WHERE runtime='opencode' AND enabled"); err != nil {
+			return err
+		}
+		if fresh {
+			for _, model := range free {
+				if !NativeModel(model) {
+					continue
+				}
+				if _, err = tx.ExecContext(ctx, "INSERT INTO ai_opencode_models VALUES($1) ON CONFLICT DO NOTHING", model); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -159,10 +171,14 @@ func (s Store) Finish(ctx context.Context, id int64, status, output, model, mess
 	if status != "succeeded" && status != "failed" {
 		output = ""
 	}
+	var event []byte
+	if v.OpenCodeEvent != nil {
+		event, _ = json.Marshal(v.OpenCodeEvent)
+	}
 	return s.QueryRowContext(ctx, `UPDATE ai_task_runs SET status=$2,finished_at=now(),
  duration_ms=GREATEST(0, floor(extract(epoch FROM (now()-started_at))*1000)::bigint),
- output_text=NULLIF($3,''),model_used=COALESCE(NULLIF($4,''),model_used),error_text=NULLIF($5,''),fallback_triggered=$6,fallback_reason=$7,context_sources_used=$8,tokens_in=$9,tokens_out=$10,provider=$11,initial_provider=$12
-WHERE id=$1 AND status IN ('queued','running') RETURNING id`, id, status, safeOutput(output), safeModel(model), Clean(message), v.Triggered, v.Reason, array(v.Sources), v.In, v.Out, v.Provider, v.Initial).Scan(&id)
+ output_text=NULLIF($3,''),model_used=COALESCE(NULLIF($4,''),model_used),error_text=NULLIF($5,''),fallback_triggered=$6,fallback_reason=$7,context_sources_used=$8,tokens_in=$9,tokens_out=$10,provider=$11,initial_provider=$12,opencode_session_id=NULLIF($13,''),opencode_last_event=$14::jsonb
+WHERE id=$1 AND status IN ('queued','running') RETURNING id`, id, status, safeOutput(output), safeModel(model), Clean(message), v.Triggered, v.Reason, array(v.Sources), v.In, v.Out, v.Provider, v.Initial, v.OpenCodeSession, event).Scan(&id)
 }
 
 func (s Store) Runs(ctx context.Context, id int64) ([]Run, error) {
@@ -175,7 +191,7 @@ func (s Store) RunSummaries(ctx context.Context) ([]Run, error) {
 
 func (s Store) queryRuns(ctx context.Context, id int64, full bool) ([]Run, error) {
 	rows, err := s.QueryContext(ctx, `SELECT id,coalesce(task_id,deleted_task_id),trigger_type,status,created_at,started_at,finished_at,
- CASE WHEN $2 THEN output_text END,error_text,duration_ms,model_used,requested_model,fallback_triggered,fallback_reason,context_sources_used,tokens_in,tokens_out
+ CASE WHEN $2 THEN output_text END,error_text,duration_ms,model_used,requested_model,fallback_triggered,fallback_reason,context_sources_used,tokens_in,tokens_out,coalesce(opencode_session_id,''),coalesce(opencode_last_event,'null'::jsonb)
 FROM ai_task_runs WHERE $1::bigint=0 OR id=$1 ORDER BY id DESC LIMIT 100`, id, full)
 	if err != nil {
 		return nil, err
@@ -184,7 +200,7 @@ FROM ai_task_runs WHERE $1::bigint=0 OR id=$1 ORDER BY id DESC LIMIT 100`, id, f
 	list := []Run{}
 	for rows.Next() {
 		var r Run
-		if err := rows.Scan(&r.ID, &r.TaskID, &r.Trigger, &r.Status, &r.Created, &r.Started, &r.Finished, &r.Output, &r.Error, &r.Duration, &r.Model, &r.Requested, &r.Triggered, &r.Reason, jsonColumn{&r.Sources}, &r.In, &r.Out); err != nil {
+		if err := rows.Scan(&r.ID, &r.TaskID, &r.Trigger, &r.Status, &r.Created, &r.Started, &r.Finished, &r.Output, &r.Error, &r.Duration, &r.Model, &r.Requested, &r.Triggered, &r.Reason, jsonColumn{&r.Sources}, &r.In, &r.Out, &r.OpenCodeSession, jsonColumn{&r.OpenCodeEvent}); err != nil {
 			return nil, err
 		}
 		list = append(list, r)

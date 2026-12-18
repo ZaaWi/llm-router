@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 )
 
 type Model struct {
@@ -56,15 +57,25 @@ func array(v []string) string {
 	return string(b)
 }
 
+type OpenCodeEvent struct {
+	Type       string `json:"type"`
+	Status     string `json:"status,omitempty"`
+	Tool       string `json:"tool,omitempty"`
+	Permission string `json:"permission,omitempty"`
+	Target     string `json:"target,omitempty"`
+}
+
 type Trace struct {
-	Requested *string  `json:"requested_model"`
-	Triggered bool     `json:"fallback_triggered"`
-	Reason    *string  `json:"fallback_reason"`
-	Sources   []string `json:"context_sources_used"`
-	In        *int64   `json:"tokens_in"`
-	Out       *int64   `json:"tokens_out"`
-	Provider  string   `json:"-"`
-	Initial   string   `json:"-"`
+	OpenCodeSession string         `json:"opencode_session_id,omitempty"`
+	OpenCodeEvent   *OpenCodeEvent `json:"opencode_last_event,omitempty"`
+	Requested       *string        `json:"requested_model"`
+	Triggered       bool           `json:"fallback_triggered"`
+	Reason          *string        `json:"fallback_reason"`
+	Sources         []string       `json:"context_sources_used"`
+	In              *int64         `json:"tokens_in"`
+	Out             *int64         `json:"tokens_out"`
+	Provider        string         `json:"-"`
+	Initial         string         `json:"-"`
 }
 
 // pgx through database/sql returns JSON bytes on Go 1.26.
@@ -81,8 +92,16 @@ func (c jsonColumn) Scan(src any) error {
 	}
 }
 
+func NativeModel(name string) bool {
+	return ValidID(name) && (name == "big-pickle" || strings.HasSuffix(name, "-free"))
+}
+
 func (s Store) Pins(ctx context.Context, id string) ([]string, error) {
-	rows, e := s.QueryContext(ctx, "SELECT model FROM ai_shortlist WHERE provider=$1 ORDER BY model", id)
+	q := "SELECT model FROM ai_shortlist WHERE provider=$1 ORDER BY model"
+	if id == "opencode" {
+		q = "SELECT model FROM ai_opencode_models WHERE $1='opencode' ORDER BY model"
+	}
+	rows, e := s.QueryContext(ctx, q, id)
 	if e != nil {
 		return nil, e
 	}
@@ -98,6 +117,14 @@ func (s Store) Pins(ctx context.Context, id string) ([]string, error) {
 	return list, rows.Err()
 }
 func (s Store) Pin(ctx context.Context, id, name string, on bool) error {
+	if id == "opencode" {
+		q := "DELETE FROM ai_opencode_models WHERE model=$1"
+		if on {
+			q = "INSERT INTO ai_opencode_models(model) VALUES($1) ON CONFLICT DO NOTHING"
+		}
+		_, err := s.ExecContext(ctx, q, name)
+		return err
+	}
 	q := "DELETE FROM ai_shortlist WHERE provider=$1 AND model=$2"
 	if on {
 		q = "INSERT INTO ai_shortlist(provider,model) VALUES($1,$2) ON CONFLICT DO NOTHING"

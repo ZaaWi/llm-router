@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/zaawi/llm-router/ai-control/internal/config"
+	"github.com/zaawi/llm-router/ai-control/internal/db"
 	"github.com/zaawi/llm-router/ai-control/internal/transport"
 )
 
@@ -27,47 +28,81 @@ func (c Client) Health(ctx context.Context) error {
 
 var sessionID = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
-func (c Client) Run(ctx context.Context, provider, model, prompt string) (string, error) {
+func (c Client) Run(ctx context.Context, provider, model, prompt string) (string, string, *db.OpenCodeEvent, error) {
 	var s struct{ ID string }
 	if err := c.Auth.Do(ctx, "POST", c.Base+"/session", map[string]string{"title": "AI task"}, &s); err != nil {
-		return "", err
+		return "", "", nil, fmt.Errorf("OpenCode session creation: %w", safeHTTPError(err))
 	}
-	if !sessionID.MatchString(s.ID) {
-		return "", transport.ErrUpstream
+	if len(s.ID) > 128 || !sessionID.MatchString(s.ID) || c.Auth.Redact(s.ID) != s.ID {
+		return "", "", nil, transport.ErrUpstream
 	}
 	base := c.Base + "/session/" + s.ID
+	promptCtx, cancelPrompt := context.WithCancel(ctx)
+	defer cancelPrompt()
+	streamCtx, stopStream := context.WithCancel(ctx)
+	defer stopStream()
+	ready := make(chan error, 1)
+	done := make(chan *db.OpenCodeEvent, 1)
+	go func() { done <- c.watch(streamCtx, cancelPrompt, s.ID, ready) }()
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	select {
+	case err := <-ready:
+		if err != nil {
+			return "", s.ID, nil, fmt.Errorf("OpenCode event stream: %w", err)
+		}
+	case <-ctx.Done():
+		return "", s.ID, nil, ctx.Err()
+	case <-timer.C:
+		return "", s.ID, nil, errors.New("OpenCode event stream did not connect")
+	}
 	var reply struct {
 		Info struct {
 			Tokens *struct{ Input, Output int64 }
 			Error  *struct {
 				Name string
 				Data struct {
-					Message    string
 					StatusCode int
 				}
 			}
 		}
-		Parts []struct{ Type, Text string }
+		Parts []part
 	}
-	err := c.Auth.Do(ctx, "POST", base+"/message", map[string]any{
+	err := c.Auth.Do(promptCtx, "POST", base+"/message", map[string]any{
 		"model": map[string]string{"providerID": provider, "modelID": model},
 		"parts": []map[string]string{{"type": "text", "text": prompt}},
 	}, &reply)
-	if err != nil {
+	stopStream()
+	last := <-done
+	for _, p := range reply.Parts {
+		if d := c.toolEvent(p); blocked(d) || d != nil && (last == nil || last.Type == "step-finish" && d.Status == "error") {
+			last = d
+		}
+	}
+	if err != nil || blocked(last) {
 		abort, stop := context.WithTimeout(context.Background(), 3*time.Second)
 		defer stop()
 		_ = c.Auth.Do(abort, "POST", base+"/abort", nil, nil)
-		return "", err
+		if blocked(last) {
+			return "", s.ID, last, errors.New("OpenCode tool blocked by headless permission policy")
+		}
+		if last == nil {
+			last = &db.OpenCodeEvent{Type: "session.message", Status: "pending"}
+		}
+		return "", s.ID, last, safeHTTPError(err)
 	}
 	if t := reply.Info.Tokens; t != nil && c.Usage != nil {
 		c.Usage(t.Input, t.Output)
 	}
 	if e := reply.Info.Error; e != nil {
-		msg := c.Auth.Redact(e.Name + " " + e.Data.Message)
-		if e.Data.StatusCode != 0 {
-			return "", fmt.Errorf("%w %s", transport.HTTPError(e.Data.StatusCode), msg)
+		msg := "OpenCode assistant error"
+		if name := c.name(e.Name); name != "" {
+			msg += " (" + name + ")"
 		}
-		return "", errors.New(msg)
+		if e.Data.StatusCode != 0 {
+			return "", s.ID, last, fmt.Errorf("%w %s", transport.HTTPError(e.Data.StatusCode), msg)
+		}
+		return "", s.ID, last, errors.New(msg)
 	}
 	var text string
 	for _, p := range reply.Parts {
@@ -76,9 +111,17 @@ func (c Client) Run(ctx context.Context, provider, model, prompt string) (string
 		}
 	}
 	if text == "" {
-		return "", transport.ErrUpstream
+		return "", s.ID, last, transport.ErrUpstream
 	}
-	return c.Auth.Redact(text), nil
+	return c.Auth.Redact(text), s.ID, last, nil
+}
+
+func safeHTTPError(err error) error {
+	var status transport.HTTPError
+	if errors.As(err, &status) {
+		return status
+	}
+	return err
 }
 
 func Generate(aliases, free []string) map[string]any {
@@ -103,6 +146,11 @@ func Generate(aliases, free []string) map[string]any {
 		enabled = append(enabled, "opencode")
 	}
 	result := map[string]any{"$schema": "https://opencode.ai/config.json", "enabled_providers": enabled, "provider": providers}
+	result["permission"] = map[string]any{
+		"*": "allow", "external_directory": "deny", "doom_loop": "deny",
+		"question": "deny", "plan_enter": "deny", "plan_exit": "deny",
+		"read": map[string]string{"*.env": "deny", "*.env.*": "deny", "*.env.example": "allow"},
+	}
 	if len(aliases) > 0 {
 		preferred := aliases[0]
 		for _, alias := range aliases {

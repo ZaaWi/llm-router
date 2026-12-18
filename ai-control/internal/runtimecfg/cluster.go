@@ -92,16 +92,15 @@ func Save(ctx context.Context, data map[string][]byte) error {
 func restart(ctx context.Context, name string) error {
 	return kube(ctx, "/apis/apps/v1/namespaces/llm-router/deployments/"+name, obj{"spec": obj{"template": obj{"metadata": obj{"annotations": obj{"ai-control/reloaded": time.Now().UTC().Format(time.RFC3339Nano)}}}}}, nil)
 }
-func Render(models []db.Model) (obj, obj) {
+func Render(models []db.Model, free []string) (obj, obj) {
 	list := []obj{}
-	gateway, free := []string{}, []string{}
+	gateway := []string{}
 	fallbacks := []map[string][]string{}
 	for _, m := range models {
 		if !m.Enabled {
 			continue
 		}
 		if m.Runtime == "opencode" {
-			free = append(free, m.Upstream)
 			continue
 		}
 		p := obj{"timeout": m.Timeout, "stream_timeout": m.Timeout}
@@ -136,17 +135,27 @@ func Render(models []db.Model) (obj, obj) {
 	}
 	return obj{"model_list": list, "router_settings": router, "litellm_settings": obj{"drop_params": true, "set_verbose": false, "turn_off_message_logging": true}, "general_settings": obj{"master_key": "os.environ/LITELLM_MASTER_KEY", "store_model_in_db": true, "allow_client_side_credentials": false, "disable_spend_logs": true, "disable_master_key_return": true}}, opencode.Generate(gateway, free)
 }
-func Apply(ctx context.Context, models []db.Model) error {
-	l, o := Render(models)
+func Apply(ctx context.Context, models []db.Model, free []string) error {
+	l, o := Render(models, free)
 	lb, _ := json.Marshal(l)
 	ob, _ := json.Marshal(o)
 	if e := kube(ctx, core+"configmaps/litellm-config", obj{"data": obj{"config.yaml": string(lb)}}, nil); e != nil {
 		return e
 	}
-	if e := kube(ctx, core+"configmaps/ai-opencode", obj{"apiVersion": "v1", "kind": "ConfigMap", "metadata": obj{"name": "ai-opencode", "namespace": "llm-router"}, "data": obj{"opencode.json": string(ob)}}, nil); e != nil {
+	if e := restart(ctx, "litellm"); e != nil {
 		return e
 	}
-	if e := restart(ctx, "litellm"); e != nil {
+	return applyOpenCode(ctx, ob)
+}
+
+func ApplyOpenCode(ctx context.Context, models []db.Model, free []string) error {
+	_, o := Render(models, free)
+	ob, _ := json.Marshal(o)
+	return applyOpenCode(ctx, ob)
+}
+
+func applyOpenCode(ctx context.Context, ob []byte) error {
+	if e := kube(ctx, core+"configmaps/ai-opencode", obj{"apiVersion": "v1", "kind": "ConfigMap", "metadata": obj{"name": "ai-opencode", "namespace": "llm-router"}, "data": obj{"opencode.json": string(ob)}}, nil); e != nil {
 		return e
 	}
 	return restart(ctx, "opencode")
@@ -175,7 +184,11 @@ func Bootstrap(ctx context.Context, s db.Store) error {
 	if e != nil {
 		return e
 	}
-	l, o := Render(models)
+	free, e := s.Pins(ctx, "opencode")
+	if e != nil {
+		return e
+	}
+	l, o := Render(models, free)
 	for path, want := range map[string]struct {
 		key  string
 		spec obj
@@ -187,7 +200,7 @@ func Bootstrap(ctx context.Context, s db.Store) error {
 		}
 		desired, _ := json.Marshal(want.spec)
 		if current.Data[want.key] != string(desired) {
-			return Apply(ctx, models)
+			return Apply(ctx, models, free)
 		}
 	}
 	return nil

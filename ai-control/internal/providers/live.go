@@ -259,16 +259,14 @@ func (c Client) Browse(ctx context.Context, id, filter string) ([]Item, error) {
 		seen[m.ID] = true
 	}
 	add := func(name string) {
-		if !seen[name] && db.ValidID(name) && (name == "big-pickle" || strings.HasSuffix(name, "-free")) {
+		if !seen[name] && db.NativeModel(name) {
 			list = append(list, Item{ID: name, Free: true})
 			seen[name] = true
 		}
 	}
-	if models, e := c.Store.Models(ctx); e == nil {
-		for _, m := range models {
-			if m.Runtime == "opencode" {
-				add(m.Upstream)
-			}
+	if pinned, e := c.Store.Pins(ctx, id); e == nil {
+		for _, name := range pinned {
+			add(name)
 		}
 	}
 	catalog, cancel := context.WithTimeout(ctx, 3*time.Second)

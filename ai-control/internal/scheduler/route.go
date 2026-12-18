@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/zaawi/llm-router/ai-control/internal/db"
+	"github.com/zaawi/llm-router/ai-control/internal/opencode"
 	"github.com/zaawi/llm-router/ai-control/internal/sources"
 	"github.com/zaawi/llm-router/ai-control/internal/transport"
 	"strings"
@@ -82,7 +83,11 @@ func (r Router) attempt(ctx context.Context, t db.Task, m db.Model, v *db.Trace)
 			p, id = "opencode", m.Upstream
 		}
 		r.Agent.Usage = usage
-		return r.Agent.Run(ctx, p, id, t.Prompt)
+		out, session, event, err := r.Agent.Run(ctx, p, id, t.Prompt)
+		if session != "" {
+			v.OpenCodeSession, v.OpenCodeEvent = session, event
+		}
+		return out, err
 	}
 	c, id := r.Gateway, Direct(m)
 	if m.Runtime == "ollama" {
@@ -121,7 +126,14 @@ func (s *Scheduler) execute(ctx context.Context, t db.Task) (string, string, db.
 	v.Initial = m.Provider
 	out, err := s.Router.attempt(ctx, t, m, &v)
 	if err != nil && ctx.Err() == nil && m.Fallback != nil {
-		reason := db.Clean(m.Provider + ": " + err.Error())
+		reason := m.Provider + ": " + err.Error()
+		if v.OpenCodeSession != "" {
+			reason += " (OpenCode session " + v.OpenCodeSession + ")"
+		}
+		if details := opencode.Describe(v.OpenCodeEvent); details != "" {
+			reason += "\n" + details
+		}
+		reason = db.Clean(reason)
 		v.Triggered = true
 		v.Reason = &reason
 		m = Lookup(models, *m.Fallback)

@@ -44,11 +44,7 @@ func (a Auth) Do(ctx context.Context, method, url string, in, out any) error {
 		return ErrUpstream
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if a.User != "" {
-		req.SetBasicAuth(a.User, a.Password)
-	} else if a.Bearer != "" {
-		req.Header.Set("Authorization", "Bearer "+a.Bearer)
-	}
+	a.authorize(req)
 	resp, err := client.Do(req)
 	if err != nil && ctx.Err() != nil {
 		return ctx.Err()
@@ -82,4 +78,34 @@ func (a Auth) Redact(text string) string {
 		}
 	}
 	return db.Clean(text)
+}
+
+func (a Auth) authorize(req *http.Request) {
+	if a.User != "" {
+		req.SetBasicAuth(a.User, a.Password)
+	} else if a.Bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+a.Bearer)
+	}
+}
+
+// Stream opens an authenticated SSE response. The caller owns the response body.
+func (a Auth) Stream(ctx context.Context, url string) (io.ReadCloser, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, ErrUpstream
+	}
+	a.authorize(req)
+	req.Header.Set("Accept", "text/event-stream")
+	resp, err := client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, ErrUpstream
+	}
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+		resp.Body.Close()
+		return nil, ErrUpstream
+	}
+	return resp.Body, nil
 }
