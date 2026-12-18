@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/robfig/cron/v3"
 
@@ -141,7 +142,14 @@ func (s *Scheduler) Run(ctx context.Context) {
 						message += "\n" + details
 					}
 				}
-				log.Printf("run=%d runner=%s status=%s timeout_seconds=%d", id, t.Runner, status, t.Timeout)
+				fields := fmt.Sprintf("run=%d runner=%s status=%s model=%s timeout_seconds=%d", id, t.Runner, status, model, t.Timeout)
+				if trace.OpenCodeSession != "" {
+					fields += " opencode_session_id=" + trace.OpenCodeSession
+				}
+				if summary := safeLogSummary(message); summary != "" {
+					fields += fmt.Sprintf(" error=%q", summary)
+				}
+				log.Print(fields)
 				record, end := context.WithTimeout(context.Background(), 5*time.Second)
 				defer end()
 				if err := s.Store.Finish(record, id, status, output, model, message, trace); err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -159,6 +167,29 @@ func (s *Scheduler) Run(ctx context.Context) {
 		case <-ticker.C:
 		}
 	}
+}
+
+func safeLogSummary(message string) string {
+	if strings.TrimSpace(message) == "" {
+		return ""
+	}
+	cleaned := db.Clean(message)
+	lines := strings.Split(strings.ReplaceAll(cleaned, "\r\n", "\n"), "\n")
+	parts := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if trimmed := strings.Join(strings.Fields(line), " "); trimmed != "" {
+			parts = append(parts, trimmed)
+		}
+	}
+	summary := strings.Join(parts, " | ")
+	if len(summary) <= 240 {
+		return summary
+	}
+	end := 237
+	for end > 0 && !utf8.RuneStart(summary[end]) {
+		end--
+	}
+	return summary[:end] + "..."
 }
 
 func outcome(ctx context.Context, err error) string {

@@ -9,8 +9,8 @@ import (
 	"github.com/zaawi/llm-router/ai-control/internal/db"
 	"github.com/zaawi/llm-router/ai-control/internal/opencode"
 	"github.com/zaawi/llm-router/ai-control/internal/transport"
+	"slices"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -96,16 +96,17 @@ func (c Client) Status(ctx context.Context, id string, check bool) (Status, erro
 }
 
 type Item struct {
-	ID      string `json:"id"`
-	Context int    `json:"context_length"`
-	Free    bool   `json:"free"`
+	ID       string `json:"id"`
+	Context  int    `json:"context_length"`
+	Free     bool   `json:"free"`
+	Runnable bool   `json:"runnable"`
 }
 
 func (c Client) Models(ctx context.Context, id, filter string) ([]Item, error) {
 	list := []Item{}
 	add := func(m string, n int, free bool) {
 		if db.ValidID(m) && (filter == "" || free && filter == "free" || !free && filter == "paid") {
-			list = append(list, Item{m, n, free})
+			list = append(list, Item{ID: m, Context: n, Free: free, Runnable: true})
 		}
 	}
 	switch id {
@@ -152,14 +153,15 @@ func (c Client) Models(ctx context.Context, id, filter string) ([]Item, error) {
 		}
 	case "opencode":
 		type native struct {
-			ID, ProviderID string
-			Limit          struct{ Context int }
+			ID, ProviderID, Status string
+			Limit                  struct{ Context int }
 		}
 		var r struct{ Data []native }
 		err := c.Agent.Auth.Do(ctx, "GET", c.Agent.Base+"/api/model", nil, &r)
 		if err != nil || len(r.Data) == 0 {
 			var legacy struct {
-				All []struct {
+				Connected []string
+				All       []struct {
 					ID     string
 					Models map[string]native
 				}
@@ -167,19 +169,25 @@ func (c Client) Models(ctx context.Context, id, filter string) ([]Item, error) {
 			if e := c.Agent.Auth.Do(ctx, "GET", c.Agent.Base+"/provider", nil, &legacy); e != nil {
 				return nil, e
 			}
-			for _, p := range legacy.All {
-				if p.ID == "opencode" {
-					for id, m := range p.Models {
-						m.ID = id
-						m.ProviderID = p.ID
-						r.Data = append(r.Data, m)
+			active := legacy.Connected == nil || slices.Contains(legacy.Connected, "opencode")
+			if active {
+				for _, p := range legacy.All {
+					if p.ID == "opencode" {
+						for id, m := range p.Models {
+							if m.Status == "deprecated" {
+								continue
+							}
+							m.ID = id
+							m.ProviderID = p.ID
+							r.Data = append(r.Data, m)
+						}
 					}
 				}
 			}
 		}
 		for _, m := range r.Data {
-			if m.ProviderID == "opencode" {
-				add(m.ID, m.Limit.Context, m.ID == "big-pickle" || strings.HasSuffix(m.ID, "-free"))
+			if m.ProviderID == "opencode" && m.Status != "deprecated" {
+				add(m.ID, m.Limit.Context, db.NativeModel(m.ID))
 			}
 		}
 	default:
@@ -247,7 +255,85 @@ func (c Client) Stats(ctx context.Context) (*Stats, error) {
 	return s, nil
 }
 
-// Browse also includes free models hidden by the running OpenCode whitelist.
+var zenCatalogURL = "https://opencode.ai/zen/v1/models"
+
+func (c Client) zenFree(ctx context.Context) ([]Item, error) {
+	catalog, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	var r struct {
+		Data []struct {
+			ID     string
+			Status string
+			Limit  struct{ Context int }
+			Cost   struct {
+				Text *struct {
+					Input  struct{ Price float64 }
+					Output struct{ Price float64 }
+				}
+			}
+		}
+	}
+	if err := (transport.Auth{}).Do(catalog, "GET", zenCatalogURL, nil, &r); err != nil {
+		return nil, err
+	}
+	list := []Item{}
+	for _, m := range r.Data {
+		if !db.NativeModel(m.ID) || m.Status == "deprecated" {
+			continue
+		}
+		if m.Cost.Text != nil && (m.Cost.Text.Input.Price > 0 || m.Cost.Text.Output.Price > 0) {
+			continue
+		}
+		list = append(list, Item{ID: m.ID, Context: m.Limit.Context, Free: true, Runnable: false})
+	}
+	return list, nil
+}
+
+// OpenCodeServed reports whether model is currently served by OpenCode's active opencode provider.
+func (c Client) OpenCodeServed(ctx context.Context, model string) (bool, error) {
+	if !db.NativeModel(model) {
+		return false, nil
+	}
+	list, err := c.Models(ctx, "opencode", "free")
+	if err != nil {
+		return false, err
+	}
+	for _, m := range list {
+		if m.ID == model && m.Runnable {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// OpenCodeAllowed reports whether model is eligible for the OpenCode free whitelist:
+// either already served by OpenCode's active opencode provider or listed as an active
+// free model in OpenCode's public Zen catalog.
+func (c Client) OpenCodeAllowed(ctx context.Context, model string) (bool, error) {
+	if !db.NativeModel(model) {
+		return false, nil
+	}
+	served, err := c.OpenCodeServed(ctx, model)
+	if err == nil && served {
+		return true, nil
+	}
+	zen, zenErr := c.zenFree(ctx)
+	if zenErr == nil {
+		for _, m := range zen {
+			if m.ID == model {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+// Browse also includes active free Zen models hidden by the running OpenCode whitelist.
+// Only models actually served by OpenCode's active opencode provider are marked Runnable.
 // Never forward runtime credentials to the public catalog.
 func (c Client) Browse(ctx context.Context, id, filter string) ([]Item, error) {
 	list, err := c.Models(ctx, id, filter)
@@ -258,23 +344,12 @@ func (c Client) Browse(ctx context.Context, id, filter string) ([]Item, error) {
 	for _, m := range list {
 		seen[m.ID] = true
 	}
-	add := func(name string) {
-		if !seen[name] && db.NativeModel(name) {
-			list = append(list, Item{ID: name, Free: true})
-			seen[name] = true
-		}
-	}
-	if pinned, e := c.Store.Pins(ctx, id); e == nil {
-		for _, name := range pinned {
-			add(name)
-		}
-	}
-	catalog, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	var r struct{ Data []struct{ ID string } }
-	if (transport.Auth{}).Do(catalog, "GET", "https://opencode.ai/zen/v1/models", nil, &r) == nil {
-		for _, m := range r.Data {
-			add(m.ID)
+	if zen, e := c.zenFree(ctx); e == nil {
+		for _, m := range zen {
+			if !seen[m.ID] {
+				list = append(list, m)
+				seen[m.ID] = true
+			}
 		}
 	}
 	if len(list) > 0 {

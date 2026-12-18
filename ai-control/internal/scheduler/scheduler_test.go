@@ -345,3 +345,15 @@ func TestIsolation(t *testing.T) {
 		t.Fatal("Class A agent")
 	}
 }
+
+func TestSafeLogSummary(t *testing.T) {
+	raw := "opencode: Upstream HTTP 500\nOpenCode last event: message.part.updated · api_key=sk-1234567890abcdef"
+	got := safeLogSummary(raw)
+	if strings.Contains(got, "\n") || strings.Contains(got, "sk-1234567890abcdef") || !strings.Contains(got, "Upstream HTTP 500 | OpenCode last event:") {
+		t.Fatalf("unexpected safeLogSummary: %q", got)
+	}
+	long := strings.Repeat("a", 300)
+	if got := safeLogSummary(long); len(got) > 240 || !strings.HasSuffix(got, "...") {
+		t.Fatalf("expected truncated summary <= 240 bytes, got len=%d", len(got))
+	}
+}

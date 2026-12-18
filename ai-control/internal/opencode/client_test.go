@@ -19,7 +19,7 @@ func TestConfig(t *testing.T) {
 	for _, free := range [][]string{nil, {"demo-free"}} {
 		b, err := json.Marshal(Generate([]string{"local-private"}, free))
 		s := string(b)
-		if err != nil || !strings.Contains(s, `"external_directory":"deny"`) || strings.Contains(s, "MASTER") || !strings.Contains(s, "{env:LITELLM_INFERENCE_KEY}") || !strings.Contains(s, "http://litellm.llm-router.svc.cluster.local:4000/v1") || strings.Contains(s, `"whitelist":["demo-free"]`) != (len(free) > 0) {
+		if err != nil || !strings.Contains(s, `"bash":"deny"`) || !strings.Contains(s, `"external_directory":"deny"`) || strings.Contains(s, "MASTER") || !strings.Contains(s, "{env:LITELLM_INFERENCE_KEY}") || !strings.Contains(s, "http://litellm.llm-router.svc.cluster.local:4000/v1") || strings.Contains(s, `"whitelist":["demo-free"]`) != (len(free) > 0) {
 			t.Fatal("invalid provider config")
 		}
 	}
@@ -132,4 +132,245 @@ func TestSessionFailureDiagnostics(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestStructuredHTTPErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		code     int
+		body     string
+		want     string
+		forbid   string
+		wantCode transport.HTTPError
+	}{
+		{
+			name:     "unknown error wrapping model not found with stack",
+			code:     500,
+			body:     `{"name":"UnknownError","data":{"message":"ProviderModelNotFoundError: Model not found: opencode/qwen4-max-free. Did you mean: deepseek-v4.1-flash-free?\n    at <anonymous> (/$bunfs/root/chunk.js:1:1)","ref":"err_1"}}`,
+			want:     "ProviderModelNotFoundError: Model not found: opencode/qwen4-max-free",
+			forbid:   "$bunfs",
+			wantCode: 500,
+		},
+		{
+			name:     "named model not found without message",
+			code:     500,
+			body:     `{"name":"ProviderModelNotFoundError","data":{"providerID":"opencode","modelID":"qwen4-max-free"}}`,
+			want:     "ProviderModelNotFoundError: Model not found: opencode/qwen4-max-free",
+			wantCode: 500,
+		},
+		{
+			name:     "redacts secrets and auth password",
+			code:     400,
+			body:     `{"code":"BadRequest","message":"failed with super-secret-pass and api_key=sk-1234567890abcdef"}`,
+			want:     "BadRequest: failed with [redacted] and [redacted]",
+			forbid:   "super-secret-pass",
+			wantCode: 400,
+		},
+		{
+			name:     "non-json html body is discarded",
+			code:     502,
+			body:     `<html><body>502 Bad Gateway internal-host</body></html>`,
+			want:     "Upstream HTTP 502 (Bad Gateway).",
+			forbid:   "internal-host",
+			wantCode: 502,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/session":
+					fmt.Fprint(w, `{"id":"ses_err"}`)
+				case "/event":
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprint(w, "data: {}\n\n")
+					w.(http.Flusher).Flush()
+					<-r.Context().Done()
+				case "/session/ses_err/message":
+					w.WriteHeader(tc.code)
+					fmt.Fprint(w, tc.body)
+				case "/session/ses_err/abort":
+					w.WriteHeader(200)
+				default:
+					w.WriteHeader(404)
+				}
+			}))
+			defer srv.Close()
+			c := Client{Base: srv.URL, Auth: transport.Auth{User: "u", Password: "super-secret-pass"}}
+			_, _, _, err := c.Run(t.Context(), "opencode", "qwen4-max-free", "hello")
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			var status transport.HTTPError
+			if !errors.As(err, &status) || status != tc.wantCode {
+				t.Fatalf("expected HTTPError %d, got %v", tc.wantCode, err)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error %q did not contain %q", err.Error(), tc.want)
+			}
+			if tc.forbid != "" && strings.Contains(err.Error(), tc.forbid) {
+				t.Fatalf("error %q leaked forbidden substring %q", err.Error(), tc.forbid)
+			}
+		})
+	}
+}
+
+func TestDeniedExternalDirectoryPattern(t *testing.T) {
+	c := Client{}
+	cases := []struct {
+		name       string
+		part       part
+		wantPerm   string
+		wantTarget string
+	}{
+		{
+			name: "explicit pattern prefix",
+			part: part{
+				Type: "tool",
+				Tool: "read",
+				State: struct {
+					Status, Error string
+					Input         struct {
+						FilePath, Path, Workdir, Command string
+					}
+				}{
+					Status: "error",
+					Error:  deniedRule + ` Here are some of the relevant rules [{"permission":"external_directory","pattern":"/proc/1/environ","action":"deny"}]`,
+				},
+			},
+			wantPerm:   "external_directory",
+			wantTarget: "/proc/*",
+		},
+		{
+			name: "wildcard rule with bash command path",
+			part: part{
+				Type: "tool",
+				Tool: "bash",
+				State: struct {
+					Status, Error string
+					Input         struct {
+						FilePath, Path, Workdir, Command string
+					}
+				}{
+					Status: "error",
+					Input: struct {
+						FilePath, Path, Workdir, Command string
+					}{Command: "cat /proc/1/environ"},
+					Error: deniedRule + ` [{"permission":"external_directory","pattern":"*","action":"deny"}]`,
+				},
+			},
+			wantPerm:   "external_directory",
+			wantTarget: "/proc/*",
+		},
+		{
+			name: "bash denied by policy",
+			part: part{
+				Type: "tool",
+				Tool: "bash",
+				State: struct {
+					Status, Error string
+					Input         struct {
+						FilePath, Path, Workdir, Command string
+					}
+				}{
+					Status: "error",
+					Input: struct {
+						FilePath, Path, Workdir, Command string
+					}{Command: "printenv"},
+					Error: deniedRule + ` [{"permission":"bash","pattern":"*","action":"deny"}]`,
+				},
+			},
+			wantPerm:   "bash",
+			wantTarget: "shell command (arguments omitted)",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ev := c.toolEvent(tc.part)
+			if ev == nil || ev.Status != "denied" || ev.Permission != tc.wantPerm || ev.Target != tc.wantTarget {
+				t.Fatalf("unexpected event: %+v", ev)
+			}
+			desc := Describe(ev)
+			if !strings.Contains(desc, tc.wantTarget) || strings.Contains(desc, "environ") {
+				t.Fatalf("unexpected description: %q", desc)
+			}
+		})
+	}
+}
+
+func TestStepFinishAndIncrementalTokens(t *testing.T) {
+	t.Run("reply step-finish beats stopStream race without double counting", func(t *testing.T) {
+		var inTotal, outTotal int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/session":
+				fmt.Fprint(w, `{"id":"ses_ok"}`)
+			case "/event":
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, "data: {}\n\n")
+				// Step 1 arrives over SSE, step 2 does not arrive before stopStream()
+				fmt.Fprint(w, `data: {"type":"message.part.updated","properties":{"part":{"id":"prt_1","type":"step-finish","sessionID":"ses_ok","tokens":{"input":100,"output":25}}}}`+"\n\n")
+				fmt.Fprint(w, `data: {"type":"message.part.updated","properties":{"part":{"id":"prt_1","type":"step-finish","sessionID":"ses_ok","tokens":{"input":100,"output":25}}}}`+"\n\n")
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+			case "/session/ses_ok/message":
+				fmt.Fprint(w, `{"info":{"tokens":{"input":300,"output":75}},"parts":[{"id":"prt_1","type":"step-finish","tokens":{"input":100,"output":25}},{"type":"text","text":"done"},{"id":"prt_2","type":"step-finish","tokens":{"input":200,"output":50}}]}`)
+			default:
+				w.WriteHeader(404)
+			}
+		}))
+		defer srv.Close()
+		c := Client{Base: srv.URL, Usage: func(in, out int64) { inTotal += in; outTotal += out }}
+		text, id, last, err := c.Run(t.Context(), "opencode", "big-pickle", "hi")
+		if err != nil || text != "done" || id != "ses_ok" {
+			t.Fatalf("unexpected run result: text=%q id=%q err=%v", text, id, err)
+		}
+		if last == nil || last.Type != "step-finish" {
+			t.Fatalf("expected step-finish last event, got %+v", last)
+		}
+		if inTotal != 300 || outTotal != 75 {
+			t.Fatalf("expected tokens 300/75, got %d/%d", inTotal, outTotal)
+		}
+	})
+
+	t.Run("SSE step-finish tokens preserved on aborted run", func(t *testing.T) {
+		var inTotal, outTotal int64
+		prompt := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/session":
+				fmt.Fprint(w, `{"id":"ses_abort"}`)
+			case "/event":
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, "data: {}\n\n")
+				w.(http.Flusher).Flush()
+				select {
+				case <-prompt:
+				case <-r.Context().Done():
+					return
+				}
+				fmt.Fprint(w, `data: {"type":"message.part.updated","properties":{"part":{"id":"prt_1","type":"step-finish","sessionID":"ses_abort","tokens":{"input":120,"output":30}}}}`+"\n\n")
+				fmt.Fprint(w, `data: {"type":"message.part.updated","properties":{"part":{"id":"prt_2","type":"step-finish","sessionID":"ses_abort","tokens":{"input":80,"output":15}}}}`+"\n\n")
+				fmt.Fprint(w, `data: {"type":"message.part.updated","properties":{"part":{"type":"tool","sessionID":"ses_abort","callID":"call_1","tool":"bash","state":{"status":"error","input":{"command":"env"},"error":"The user has specified a rule which prevents you from using this specific tool call. [{\"permission\":\"bash\",\"pattern\":\"*\",\"action\":\"deny\"}]"}}}}`+"\n\n")
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+			case "/session/ses_abort/message":
+				io.Copy(io.Discard, r.Body)
+				close(prompt)
+				<-r.Context().Done()
+			case "/session/ses_abort/abort":
+				w.WriteHeader(200)
+			default:
+				w.WriteHeader(404)
+			}
+		}))
+		defer srv.Close()
+		c := Client{Base: srv.URL, Usage: func(in, out int64) { inTotal += in; outTotal += out }}
+		_, _, last, err := c.Run(t.Context(), "opencode", "big-pickle", "hi")
+		if err == nil || last == nil || last.Status != "denied" || last.Permission != "bash" {
+			t.Fatalf("expected denied bash error, got last=%+v err=%v", last, err)
+		}
+		if inTotal != 200 || outTotal != 45 {
+			t.Fatalf("expected incremental tokens 200/45 on aborted run, got %d/%d", inTotal, outTotal)
+		}
+	})
 }

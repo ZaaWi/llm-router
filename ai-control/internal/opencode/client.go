@@ -2,10 +2,13 @@ package opencode
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/zaawi/llm-router/ai-control/internal/config"
 	"github.com/zaawi/llm-router/ai-control/internal/db"
@@ -31,7 +34,7 @@ var sessionID = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 func (c Client) Run(ctx context.Context, provider, model, prompt string) (string, string, *db.OpenCodeEvent, error) {
 	var s struct{ ID string }
 	if err := c.Auth.Do(ctx, "POST", c.Base+"/session", map[string]string{"title": "AI task"}, &s); err != nil {
-		return "", "", nil, fmt.Errorf("OpenCode session creation: %w", safeHTTPError(err))
+		return "", "", nil, fmt.Errorf("OpenCode session creation: %w", c.safeHTTPError(err))
 	}
 	if len(s.ID) > 128 || !sessionID.MatchString(s.ID) || c.Auth.Redact(s.ID) != s.ID {
 		return "", "", nil, transport.ErrUpstream
@@ -42,8 +45,9 @@ func (c Client) Run(ctx context.Context, provider, model, prompt string) (string
 	streamCtx, stopStream := context.WithCancel(ctx)
 	defer stopStream()
 	ready := make(chan error, 1)
-	done := make(chan *db.OpenCodeEvent, 1)
-	go func() { done <- c.watch(streamCtx, cancelPrompt, s.ID, ready) }()
+	stepFinished := make(chan struct{}, 1)
+	done := make(chan watchResult, 1)
+	go func() { done <- c.watch(streamCtx, cancelPrompt, s.ID, ready, stepFinished) }()
 	timer := time.NewTimer(3 * time.Second)
 	defer timer.Stop()
 	select {
@@ -62,6 +66,7 @@ func (c Client) Run(ctx context.Context, provider, model, prompt string) (string
 			Error  *struct {
 				Name string
 				Data struct {
+					Message    string
 					StatusCode int
 				}
 			}
@@ -72,11 +77,42 @@ func (c Client) Run(ctx context.Context, provider, model, prompt string) (string
 		"model": map[string]string{"providerID": provider, "modelID": model},
 		"parts": []map[string]string{{"type": "text", "text": prompt}},
 	}, &reply)
+	var replyStepFinish bool
+	for _, p := range reply.Parts {
+		if p.Type == "step-finish" {
+			replyStepFinish = true
+		}
+	}
+	if err == nil && reply.Info.Error == nil && !replyStepFinish {
+		drain := time.NewTimer(150 * time.Millisecond)
+		select {
+		case <-stepFinished:
+		case <-ctx.Done():
+		case <-drain.C:
+		}
+		drain.Stop()
+	}
 	stopStream()
-	last := <-done
+	res := <-done
+	hadSSEStepTokens := res.sawStepTokens
+	last := res.last
 	for _, p := range reply.Parts {
 		if d := c.toolEvent(p); blocked(d) || d != nil && (last == nil || last.Type == "step-finish" && d.Status == "error") {
 			last = d
+		} else if p.Type == "step-finish" && p.Tokens != nil {
+			if p.ID != "" || !hadSSEStepTokens {
+				res.addStepTokens(p.ID, p.Tokens)
+			}
+		}
+	}
+	if err == nil && reply.Info.Error == nil && !blocked(last) && replyStepFinish {
+		last = &db.OpenCodeEvent{Type: "step-finish"}
+	}
+	if c.Usage != nil {
+		if res.sawStepTokens {
+			c.Usage(res.in, res.out)
+		} else if err == nil && reply.Info.Tokens != nil {
+			c.Usage(reply.Info.Tokens.Input, reply.Info.Tokens.Output)
 		}
 	}
 	if err != nil || blocked(last) {
@@ -89,15 +125,15 @@ func (c Client) Run(ctx context.Context, provider, model, prompt string) (string
 		if last == nil {
 			last = &db.OpenCodeEvent{Type: "session.message", Status: "pending"}
 		}
-		return "", s.ID, last, safeHTTPError(err)
-	}
-	if t := reply.Info.Tokens; t != nil && c.Usage != nil {
-		c.Usage(t.Input, t.Output)
+		return "", s.ID, last, c.safeHTTPError(err)
 	}
 	if e := reply.Info.Error; e != nil {
 		msg := "OpenCode assistant error"
 		if name := c.name(e.Name); name != "" {
 			msg += " (" + name + ")"
+		}
+		if detail := c.safeErrorDetail(e.Data.Message); detail != "" {
+			msg += ": " + detail
 		}
 		if e.Data.StatusCode != 0 {
 			return "", s.ID, last, fmt.Errorf("%w %s", transport.HTTPError(e.Data.StatusCode), msg)
@@ -116,7 +152,102 @@ func (c Client) Run(ctx context.Context, provider, model, prompt string) (string
 	return c.Auth.Redact(text), s.ID, last, nil
 }
 
-func safeHTTPError(err error) error {
+func (c Client) safeErrorDetail(raw string) string {
+	line, _, _ := strings.Cut(raw, "\n")
+	line, _, _ = strings.Cut(line, "\r")
+	line = strings.Join(strings.Fields(c.Auth.Redact(line)), " ")
+	if len(line) <= 240 {
+		return line
+	}
+	end := 237
+	for end > 0 && !utf8.RuneStart(line[end]) {
+		end--
+	}
+	return line[:end] + "..."
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func (c Client) parseHTTPErrorBody(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var payload struct {
+		Name       string `json:"name"`
+		Tag        string `json:"_tag"`
+		Code       string `json:"code"`
+		Message    string `json:"message"`
+		ProviderID string `json:"providerID"`
+		ModelID    string `json:"modelID"`
+		Data       struct {
+			Message    string `json:"message"`
+			ProviderID string `json:"providerID"`
+			ModelID    string `json:"modelID"`
+		} `json:"data"`
+		Error struct {
+			Name    string `json:"name"`
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(raw, &payload) != nil {
+		return ""
+	}
+	var code string
+	for _, candidate := range []string{payload.Name, payload.Tag, payload.Code, payload.Error.Name, payload.Error.Code} {
+		if valid := c.name(candidate); valid != "" {
+			code = valid
+			break
+		}
+	}
+	msg := firstNonEmpty(payload.Data.Message, payload.Message, payload.Error.Message)
+	if msg == "" {
+		pid := firstNonEmpty(payload.Data.ProviderID, payload.ProviderID)
+		mid := firstNonEmpty(payload.Data.ModelID, payload.ModelID)
+		if mid != "" && db.ValidID(mid) {
+			if pid != "" && db.ValidID(pid) {
+				msg = "Model not found: " + pid + "/" + mid
+			} else {
+				msg = "Model not found: " + mid
+			}
+		} else if pid != "" && db.ValidID(pid) {
+			msg = "Provider error: " + pid
+		}
+	}
+	detail := c.safeErrorDetail(msg)
+	if code == "UnknownError" && detail != "" {
+		if prefix, _, ok := strings.Cut(detail, ":"); ok && c.name(strings.TrimSpace(prefix)) != "" {
+			return detail
+		}
+	}
+	switch {
+	case code != "" && detail != "":
+		if strings.HasPrefix(detail, code+":") {
+			return detail
+		}
+		return code + ": " + detail
+	case code != "":
+		return code
+	default:
+		return detail
+	}
+}
+
+func (c Client) safeHTTPError(err error) error {
+	var respErr transport.HTTPResponseError
+	if errors.As(err, &respErr) {
+		if detail := c.parseHTTPErrorBody(respErr.Body); detail != "" {
+			return fmt.Errorf("%w %s", respErr.Status, detail)
+		}
+		return respErr.Status
+	}
 	var status transport.HTTPError
 	if errors.As(err, &status) {
 		return status
@@ -147,7 +278,7 @@ func Generate(aliases, free []string) map[string]any {
 	}
 	result := map[string]any{"$schema": "https://opencode.ai/config.json", "enabled_providers": enabled, "provider": providers}
 	result["permission"] = map[string]any{
-		"*": "allow", "external_directory": "deny", "doom_loop": "deny",
+		"*": "allow", "bash": "deny", "external_directory": "deny", "doom_loop": "deny",
 		"question": "deny", "plan_enter": "deny", "plan_exit": "deny",
 		"read": map[string]string{"*.env": "deny", "*.env.*": "deny", "*.env.example": "allow"},
 	}

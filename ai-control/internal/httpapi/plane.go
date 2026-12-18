@@ -78,6 +78,17 @@ func plane(mux *http.ServeMux, s *scheduler.Scheduler) {
 					reply(w, 200, true, s.Store.Pin(ctx, id, in.Model, in.Pinned))
 					return
 				}
+				if in.Pinned {
+					ok, err := client.OpenCodeAllowed(ctx, in.Model)
+					if err != nil {
+						upstream(w, err)
+						return
+					}
+					if !ok {
+						failure(w, 400, "Model is not served by OpenCode.")
+						return
+					}
+				}
 				rows, err := s.Store.Models(ctx)
 				if err != nil {
 					reply(w, 0, nil, err)
@@ -223,9 +234,21 @@ func plane(mux *http.ServeMux, s *scheduler.Scheduler) {
 			failure(w, 400, "invalid alias")
 			return
 		}
-		if r.Method != "DELETE" && m.Enabled && m.Runtime == "opencode" && !slices.Contains(free, m.Upstream) {
-			failure(w, 409, "Enable this model in the OpenCode connector first.")
-			return
+		if r.Method != "DELETE" && m.Enabled && m.Runtime == "opencode" {
+			if !slices.Contains(free, m.Upstream) {
+				failure(w, 409, "Enable this model in the OpenCode connector first.")
+				return
+			}
+			client := providers.Client{Store: s.Store, Local: s.Router.Local.Base, Agent: s.Router.Agent}
+			served, err := client.OpenCodeServed(ctx, m.Upstream)
+			if err != nil {
+				upstream(w, err)
+				return
+			}
+			if !served {
+				failure(w, 409, "Model is not served by the active OpenCode provider.")
+				return
+			}
 		}
 		if m.Profile != "" {
 			keys, err := runtimecfg.Keys(ctx)

@@ -29,6 +29,25 @@ func (e HTTPError) Error() string {
 	return fmt.Sprintf("Upstream HTTP %d (%s).", int(e), http.StatusText(int(e)))
 }
 
+// HTTPResponseError carries the status plus a bounded raw body for callers that
+// perform structured, sanitized error parsing. Raw bodies are never exposed by Error().
+type HTTPResponseError struct {
+	Status HTTPError
+	Body   []byte
+	Detail string
+}
+
+func (e HTTPResponseError) Error() string {
+	if e.Detail != "" {
+		return e.Status.Error() + " " + e.Detail
+	}
+	return e.Status.Error()
+}
+
+func (e HTTPResponseError) Unwrap() error {
+	return e.Status
+}
+
 type Auth struct{ Bearer, User, Password string }
 
 // Never propagate provider bodies, URLs, or header parsing errors.
@@ -55,11 +74,13 @@ func (a Auth) Do(ctx context.Context, method, url string, in, out any) error {
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
 		status := HTTPError(resp.StatusCode)
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 65536))
 		var body struct{ Error struct{ Message string } }
-		if json.NewDecoder(io.LimitReader(resp.Body, 65536)).Decode(&body) == nil && body.Error.Message != "" {
-			return fmt.Errorf("%w %s", status, a.Redact(body.Error.Message))
+		var detail string
+		if json.Unmarshal(raw, &body) == nil && body.Error.Message != "" {
+			detail = a.Redact(body.Error.Message)
 		}
-		return status
+		return HTTPResponseError{Status: status, Body: raw, Detail: detail}
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 12<<20+1))
 	if ctx.Err() != nil {

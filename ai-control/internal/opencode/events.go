@@ -11,9 +11,15 @@ import (
 	"github.com/zaawi/llm-router/ai-control/internal/db"
 )
 
+type tokenUsage struct {
+	Input  int64
+	Output int64
+}
+
 type part struct {
-	Type, Text, SessionID, CallID, Tool string
-	State                               struct {
+	ID, Type, Text, SessionID, CallID, Tool string
+	Tokens                                  *tokenUsage
+	State                                   struct {
 		Status, Error string
 		Input         struct {
 			FilePath, Path, Workdir, Command string
@@ -68,6 +74,28 @@ func target(file, command string) string {
 
 const deniedRule = "The user has specified a rule which prevents you from using this specific tool call."
 
+func deniedPattern(pattern string) string {
+	p := strings.TrimSpace(pattern)
+	if p == "" || p == "*" {
+		return ""
+	}
+	p = strings.TrimSuffix(p, "/*")
+	p = strings.TrimSuffix(p, "*")
+	if p == "" {
+		return ""
+	}
+	p = path.Clean(p)
+	for _, dir := range []string{"/workspace", "/etc", "/root", "/home", "/tmp", "/var", "/proc", "/run", "/usr", "/sys", "/dev", "/opt"} {
+		if p == dir || strings.HasPrefix(p, dir+"/") {
+			return dir + "/*"
+		}
+	}
+	if path.IsAbs(p) || p == ".." || strings.HasPrefix(p, "../") {
+		return "outside workspace"
+	}
+	return ""
+}
+
 func (c Client) toolEvent(p part) *db.OpenCodeEvent {
 	if p.Type != "tool" {
 		return nil
@@ -92,11 +120,27 @@ func (c Client) toolEvent(p part) *db.OpenCodeEvent {
 		if _, rules, ok := strings.Cut(p.State.Error, deniedRule); ok {
 			d.Status = "denied"
 			if _, data, hasRules := strings.Cut(rules, "["); hasRules {
-				var parsed []struct{ Permission, Action string }
-				if json.Unmarshal([]byte("["+data), &parsed) == nil {
+				var parsed []struct{ Permission, Pattern, Action string }
+				if json.NewDecoder(strings.NewReader("[" + data)).Decode(&parsed) == nil {
 					for _, rule := range parsed {
 						if rule.Action == "deny" {
 							d.Permission = c.name(rule.Permission)
+							if rule.Permission == "external_directory" {
+								if pat := deniedPattern(rule.Pattern); pat != "" {
+									d.Target = pat
+								}
+							}
+						}
+					}
+				}
+			}
+			if d.Permission == "external_directory" && input.Command != "" && !strings.HasSuffix(d.Target, "/*") {
+				for _, tok := range strings.Fields(input.Command) {
+					clean := strings.Trim(tok, `"'()[]{}<>;,|&`)
+					if strings.HasPrefix(clean, "/") || clean == ".." || strings.HasPrefix(clean, "../") {
+						if pat := deniedPattern(clean); pat != "" {
+							d.Target = pat
+							break
 						}
 					}
 				}
@@ -126,17 +170,52 @@ func blocked(d *db.OpenCodeEvent) bool {
 	return d != nil && (d.Status == "denied" || d.Type == "permission.asked" || d.Type == "question.asked")
 }
 
-func (c Client) watch(ctx context.Context, cancelPrompt context.CancelFunc, id string, ready chan<- error) *db.OpenCodeEvent {
+type watchResult struct {
+	last          *db.OpenCodeEvent
+	steps         map[string]tokenUsage
+	in            int64
+	out           int64
+	sawStepTokens bool
+}
+
+func (r *watchResult) addStepTokens(id string, t *tokenUsage) {
+	if t == nil {
+		return
+	}
+	r.sawStepTokens = true
+	in := max(int64(0), t.Input)
+	out := max(int64(0), t.Output)
+	if id == "" {
+		r.in += in
+		r.out += out
+		return
+	}
+	if r.steps == nil {
+		r.steps = map[string]tokenUsage{}
+	}
+	prev := r.steps[id]
+	if in > prev.Input {
+		r.in += in - prev.Input
+		prev.Input = in
+	}
+	if out > prev.Output {
+		r.out += out - prev.Output
+		prev.Output = out
+	}
+	r.steps[id] = prev
+}
+
+func (c Client) watch(ctx context.Context, cancelPrompt context.CancelFunc, id string, ready chan<- error, stepFinished chan<- struct{}) watchResult {
 	body, err := c.Auth.Stream(ctx, c.Base+"/event")
 	if err != nil {
 		ready <- err
-		return nil
+		return watchResult{}
 	}
 	defer body.Close()
 	ready <- nil
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 4096), 12<<20)
-	var last *db.OpenCodeEvent
+	var res watchResult
 	calls := map[string]*db.OpenCodeEvent{}
 	for scanner.Scan() {
 		data, ok := strings.CutPrefix(scanner.Text(), "data:")
@@ -154,7 +233,7 @@ func (c Client) watch(ctx context.Context, cancelPrompt context.CancelFunc, id s
 				continue
 			}
 			if d := c.toolEvent(p.Part); d != nil {
-				last = d
+				res.last = d
 				switch d.Status {
 				case "pending", "running":
 					calls[p.Part.CallID] = d
@@ -162,7 +241,14 @@ func (c Client) watch(ctx context.Context, cancelPrompt context.CancelFunc, id s
 					delete(calls, p.Part.CallID)
 				}
 			} else if p.Part.Type == "step-start" || p.Part.Type == "step-finish" {
-				last = &db.OpenCodeEvent{Type: p.Part.Type}
+				res.last = &db.OpenCodeEvent{Type: p.Part.Type}
+				if p.Part.Type == "step-finish" {
+					res.addStepTokens(p.Part.ID, p.Part.Tokens)
+					select {
+					case stepFinished <- struct{}{}:
+					default:
+					}
+				}
 			}
 		case "permission.asked", "question.asked":
 			if p.SessionID != id {
@@ -175,16 +261,16 @@ func (c Client) watch(ctx context.Context, cancelPrompt context.CancelFunc, id s
 			if len(p.Patterns) > 0 && p.Permission == "external_directory" {
 				d.Target = target(p.Patterns[0], "")
 			}
-			last = d
+			res.last = d
 		case "session.error":
-			if p.SessionID == id && last == nil {
-				last = &db.OpenCodeEvent{Type: e.Type, Status: "error"}
+			if p.SessionID == id && res.last == nil {
+				res.last = &db.OpenCodeEvent{Type: e.Type, Status: "error"}
 			}
 		}
-		if blocked(last) {
+		if blocked(res.last) {
 			cancelPrompt()
-			return last
+			return res
 		}
 	}
-	return last
+	return res
 }

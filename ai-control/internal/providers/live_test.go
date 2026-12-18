@@ -21,7 +21,99 @@ func TestNativeDiscovery(t *testing.T) {
 	defer srv.Close()
 	c := Client{Agent: opencode.Client{Base: srv.URL, Auth: transport.Auth{User: "test"}}}
 	list, e := c.Models(t.Context(), "opencode", "free")
-	if e != nil || len(list) != 2 || list[0].Context != 2048 || list[1].ID != "new-free" {
+	if e != nil || len(list) != 2 || list[0].Context != 2048 || list[1].ID != "new-free" || !list[0].Runnable || !list[1].Runnable {
 		t.Fatal("incorrect discovery")
+	}
+}
+
+func TestOpenCodeProviderValidation(t *testing.T) {
+	zen := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"data":[
+			{"id":"big-pickle","limit":{"context":200000},"cost":{"text":{"input":{"price":0},"output":{"price":0}}}},
+			{"id":"mimo-v2.6-flash-free","limit":{"context":200000},"cost":{"text":{"input":{"price":0},"output":{"price":0}}}},
+			{"id":"qwen4-max-free","status":"deprecated","limit":{"context":1000000},"cost":{"text":{"input":{"price":0},"output":{"price":0}}}}
+		]}`))
+	}))
+	defer zen.Close()
+	origZen := zenCatalogURL
+	zenCatalogURL = zen.URL
+	defer func() { zenCatalogURL = origZen }()
+
+	oc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/model":
+			w.Write([]byte(`{"data":[]}`))
+		case "/provider":
+			w.Write([]byte(`{"connected":["opencode","gateway"],"all":[{"id":"opencode","models":{
+				"big-pickle":{"id":"big-pickle","status":"active","limit":{"context":200000}},
+				"deepseek-v4.1-flash-free":{"id":"deepseek-v4.1-flash-free","status":"active","limit":{"context":200000}},
+				"qwen4-max-free":{"id":"qwen4-max-free","status":"deprecated","limit":{"context":1000000}}
+			}}]}`))
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer oc.Close()
+
+	c := Client{Agent: opencode.Client{Base: oc.URL}}
+	served, err := c.Models(t.Context(), "opencode", "free")
+	if err != nil || len(served) != 2 {
+		t.Fatalf("expected 2 active served models, got %+v err=%v", served, err)
+	}
+	for _, m := range served {
+		if m.ID == "qwen4-max-free" || !m.Runnable {
+			t.Fatalf("unexpected model in active served list: %+v", m)
+		}
+	}
+
+	browsed, err := c.Browse(t.Context(), "opencode", "free")
+	if err != nil || len(browsed) != 3 {
+		t.Fatalf("expected 3 browsed models, got %+v err=%v", browsed, err)
+	}
+	runnable := map[string]bool{}
+	for _, m := range browsed {
+		if m.ID == "qwen4-max-free" {
+			t.Fatal("deprecated qwen4-max-free must not appear in Browse")
+		}
+		runnable[m.ID] = m.Runnable
+	}
+	if !runnable["big-pickle"] || !runnable["deepseek-v4.1-flash-free"] || runnable["mimo-v2.6-flash-free"] {
+		t.Fatalf("unexpected runnable flags: %+v", runnable)
+	}
+
+	for _, tc := range []struct {
+		model       string
+		wantServed  bool
+		wantAllowed bool
+	}{
+		{"big-pickle", true, true},
+		{"deepseek-v4.1-flash-free", true, true},
+		{"mimo-v2.6-flash-free", false, true},
+		{"qwen4-max-free", false, false},
+		{"nonexistent-free", false, false},
+	} {
+		gotServed, err := c.OpenCodeServed(t.Context(), tc.model)
+		if err != nil || gotServed != tc.wantServed {
+			t.Fatalf("OpenCodeServed(%s) = %v, %v; want %v", tc.model, gotServed, err, tc.wantServed)
+		}
+		gotAllowed, err := c.OpenCodeAllowed(t.Context(), tc.model)
+		if err != nil || gotAllowed != tc.wantAllowed {
+			t.Fatalf("OpenCodeAllowed(%s) = %v, %v; want %v", tc.model, gotAllowed, err, tc.wantAllowed)
+		}
+	}
+
+	// Disconnected opencode provider must report zero runnable models.
+	disconnected := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/model":
+			w.Write([]byte(`{"data":[]}`))
+		case "/provider":
+			w.Write([]byte(`{"connected":["gateway"],"all":[{"id":"opencode","models":{"big-pickle":{"id":"big-pickle","status":"active"}}}]}`))
+		}
+	}))
+	defer disconnected.Close()
+	c2 := Client{Agent: opencode.Client{Base: disconnected.URL}}
+	if list, err := c2.Models(t.Context(), "opencode", "free"); err != nil || len(list) != 0 {
+		t.Fatalf("disconnected opencode returned models: %+v err=%v", list, err)
 	}
 }
