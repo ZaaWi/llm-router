@@ -1,11 +1,14 @@
 package litellm
 
 import (
+	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestClient(t *testing.T) {
@@ -47,5 +50,37 @@ func TestClient(t *testing.T) {
 	}
 	if err := a.UpdateConfig(ctx, map[string]any{}); err == nil || strings.Contains(err.Error(), "sensitive") {
 		t.Error("unsafe error handling")
+	}
+}
+
+func TestOllamaDisconnect(t *testing.T) {
+	started, closed := make(chan struct{}), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		close(started)
+		select {
+		case <-r.Context().Done():
+			close(closed)
+		case <-time.After(3 * time.Second):
+		}
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, _, err := (Client{Base: srv.URL}).Chat(ctx, "local", "test"); done <- err }()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("request missing")
+	}
+	cancel()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("upstream still running")
+	}
+	if <-done != context.Canceled {
+		t.Fatal("lost cancellation")
 	}
 }

@@ -53,11 +53,26 @@ func New(token string, s *scheduler.Scheduler) http.Handler {
 		reply(w, 200, true, s.Router.Agent.Health(r.Context()))
 	})
 	mux.HandleFunc("GET /v1/tasks", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("scope") == "all" {
+			list, err := s.Store.AllTasks(r.Context())
+			reply(w, 200, list, err)
+			return
+		}
 		list, err := s.Store.Tasks(r.Context(), false)
 		reply(w, 200, list, err)
 	})
 	mux.HandleFunc("DELETE /v1/tasks/{id}", withID(func(w http.ResponseWriter, r *http.Request, id int64) {
 		reply(w, 200, true, s.Store.Disable(r.Context(), id))
+	}))
+	mux.HandleFunc("POST /v1/tasks/{id}/enable", withID(func(w http.ResponseWriter, r *http.Request, id int64) {
+		reply(w, 200, true, s.Store.Enable(r.Context(), id))
+	}))
+	mux.HandleFunc("DELETE /v1/tasks/{id}/permanent", withID(func(w http.ResponseWriter, r *http.Request, id int64) {
+		if s.Store.DeleteTask(r.Context(), id) != nil {
+			failure(w, 409, "Task missing or has queued or running work")
+			return
+		}
+		reply(w, 200, true, nil)
 	}))
 	mux.HandleFunc("POST /v1/tasks/{id}/run", withID(func(w http.ResponseWriter, r *http.Request, id int64) {
 		ids, err := s.Store.Enqueue(r.Context(), id, "", nil)

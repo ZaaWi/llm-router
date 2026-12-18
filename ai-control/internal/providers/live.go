@@ -20,10 +20,11 @@ const nim = "https://integrate.api.nvidia.com/v1/models"
 var Env = map[string]string{"openrouter": "OPENROUTER_API_KEY", "nvidia": "NVIDIA_NIM_API_KEY"}
 
 type Client struct {
-	Store db.Store
-	Agent opencode.Client
-	Local string
-	Keys  map[string][]byte
+	Profile string
+	Store   db.Store
+	Agent   opencode.Client
+	Local   string
+	Keys    map[string][]byte
 }
 type Status struct {
 	ID          string     `json:"id"`
@@ -35,7 +36,7 @@ type Status struct {
 }
 
 func (c Client) auth(id string) transport.Auth {
-	return transport.Auth{Bearer: string(c.Keys[Env[id]])}
+	return transport.Auth{Bearer: string(c.Keys[Reference(id, c.Profile)])}
 }
 func (c Client) Status(ctx context.Context, id string, check bool) (Status, error) {
 	a := c.auth(id)
@@ -47,7 +48,13 @@ func (c Client) Status(ctx context.Context, id string, check bool) (Status, erro
 	if !s.Configured {
 		return s, errors.New("provider key missing")
 	}
-	e := c.Store.QueryRowContext(ctx, "SELECT verified_at FROM ai_verified WHERE provider=$1 AND fingerprint=$2", id, s.Fingerprint).Scan(&s.Verified)
+	record := id
+	if c.Profile != "" {
+		record = Reference(id, c.Profile)
+	} else if c.Default(id) != "" {
+		record = Reference(id, c.Default(id))
+	}
+	e := c.Store.QueryRowContext(ctx, "SELECT verified_at FROM ai_verified WHERE provider=$1 AND fingerprint=$2", record, s.Fingerprint).Scan(&s.Verified)
 	if e != nil && e != sql.ErrNoRows {
 		s.Health = "verification unavailable"
 		return s, errors.New(s.Health)
@@ -81,7 +88,7 @@ func (c Client) Status(ctx context.Context, id string, check bool) (Status, erro
 		return s, e
 	}
 	s.Health = "healthy"
-	e = c.Store.QueryRowContext(ctx, "INSERT INTO ai_verified VALUES($1,$2,now()) ON CONFLICT(provider) DO UPDATE SET fingerprint=$2,verified_at=now() RETURNING verified_at", id, s.Fingerprint).Scan(&s.Verified)
+	e = c.Store.QueryRowContext(ctx, "INSERT INTO ai_verified VALUES($1,$2,now()) ON CONFLICT(provider) DO UPDATE SET fingerprint=$2,verified_at=now() RETURNING verified_at", record, s.Fingerprint).Scan(&s.Verified)
 	if e != nil {
 		return s, errors.New("verification record failed")
 	}
@@ -228,6 +235,9 @@ func (c Client) Stats(ctx context.Context) (*Stats, error) {
 			s.CreditError = code.Error()
 		}
 	}
+	if c.Profile != "" {
+		return s, nil
+	}
 	e = c.Store.QueryRowContext(ctx, `SELECT count(*) filter(where provider='openrouter')+count(*) filter(where fallback_triggered and initial_provider='openrouter'),
  count(*) filter(where provider='openrouter' and status in ('failed','timed_out'))+count(*) filter(where fallback_triggered and initial_provider='openrouter'),
  coalesce(sum(tokens_in) filter(where provider='openrouter'),0),coalesce(sum(tokens_out) filter(where provider='openrouter'),0) FROM ai_task_runs`).Scan(&s.Requests, &s.Errors, &s.TokensIn, &s.TokensOut)
@@ -235,4 +245,42 @@ func (c Client) Stats(ctx context.Context) (*Stats, error) {
 		return nil, errors.New("local stats unavailable")
 	}
 	return s, nil
+}
+
+// Browse also includes free models hidden by the running OpenCode whitelist.
+// Never forward runtime credentials to the public catalog.
+func (c Client) Browse(ctx context.Context, id, filter string) ([]Item, error) {
+	list, err := c.Models(ctx, id, filter)
+	if id != "opencode" || filter == "paid" {
+		return list, err
+	}
+	seen := map[string]bool{}
+	for _, m := range list {
+		seen[m.ID] = true
+	}
+	add := func(name string) {
+		if !seen[name] && db.ValidID(name) && (name == "big-pickle" || strings.HasSuffix(name, "-free")) {
+			list = append(list, Item{ID: name, Free: true})
+			seen[name] = true
+		}
+	}
+	if models, e := c.Store.Models(ctx); e == nil {
+		for _, m := range models {
+			if m.Runtime == "opencode" {
+				add(m.Upstream)
+			}
+		}
+	}
+	catalog, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	var r struct{ Data []struct{ ID string } }
+	if (transport.Auth{}).Do(catalog, "GET", "https://opencode.ai/zen/v1/models", nil, &r) == nil {
+		for _, m := range r.Data {
+			add(m.ID)
+		}
+	}
+	if len(list) > 0 {
+		return list, nil
+	}
+	return list, err
 }

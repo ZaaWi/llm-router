@@ -7,6 +7,7 @@ import (
 )
 
 type Model struct {
+	Profile  string  `json:"key_profile"`
 	Alias    string  `json:"alias"`
 	Runtime  string  `json:"runtime"`
 	Provider string  `json:"provider"`
@@ -38,14 +39,14 @@ func (s Store) Change(ctx context.Context, method string, m Model) error {
 	if method == "DELETE" {
 		return s.QueryRowContext(ctx, "DELETE FROM ai_models WHERE alias=$1 RETURNING alias", m.Alias).Scan(&m.Alias)
 	}
-	q := "INSERT INTO ai_models(alias,runtime,provider,upstream_model,data_class,timeout_sec,daily_budget_usd,fallback_alias,enabled) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)"
+	q := "INSERT INTO ai_models(alias,runtime,provider,upstream_model,data_class,timeout_sec,daily_budget_usd,fallback_alias,enabled,key_profile) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)"
 	if method == "PUT" {
-		q = "UPDATE ai_models SET runtime=$2,provider=$3,upstream_model=$4,data_class=$5,timeout_sec=$6,daily_budget_usd=$7,fallback_alias=$8,enabled=$9 WHERE alias=$1"
+		q = "UPDATE ai_models SET runtime=$2,provider=$3,upstream_model=$4,data_class=$5,timeout_sec=$6,daily_budget_usd=$7,fallback_alias=$8,enabled=$9,key_profile=$10 WHERE alias=$1"
 	}
-	return s.QueryRowContext(ctx, q+" RETURNING alias", m.Alias, m.Runtime, m.Provider, m.Upstream, m.Class, m.Timeout, m.Budget, m.Fallback, m.Enabled).Scan(&m.Alias)
+	return s.QueryRowContext(ctx, q+" RETURNING alias", m.Alias, m.Runtime, m.Provider, m.Upstream, m.Class, m.Timeout, m.Budget, m.Fallback, m.Enabled, m.Profile).Scan(&m.Alias)
 }
 func (s Store) Update(ctx context.Context, t Task) error {
-	return s.QueryRowContext(ctx, "UPDATE ai_tasks SET name=$2,class=$3,model=$4,runner=$5,execution_mode=$5,prompt=$6,cron=$7,event=$8,timeout_seconds=$9,context_sources=$10,delivery=$11 WHERE id=$1 AND enabled RETURNING id", t.ID, t.Name, t.Class, t.Model, t.Runner, t.Prompt, t.Cron, t.Event, t.Timeout, array(t.Sources), t.Delivery).Scan(&t.ID)
+	return s.QueryRowContext(ctx, "UPDATE ai_tasks SET name=$2,class=$3,model=$4,runner=$5,execution_mode=$5,prompt=$6,cron=$7,event=$8,timeout_seconds=$9,context_sources=$10,delivery=$11 WHERE id=$1 RETURNING id", t.ID, t.Name, t.Class, t.Model, t.Runner, t.Prompt, t.Cron, t.Event, t.Timeout, array(t.Sources), t.Delivery).Scan(&t.ID)
 }
 func array(v []string) string {
 	if v == nil {
@@ -78,4 +79,29 @@ func (c jsonColumn) Scan(src any) error {
 	default:
 		return errors.New("invalid JSON column")
 	}
+}
+
+func (s Store) Pins(ctx context.Context, id string) ([]string, error) {
+	rows, e := s.QueryContext(ctx, "SELECT model FROM ai_shortlist WHERE provider=$1 ORDER BY model", id)
+	if e != nil {
+		return nil, e
+	}
+	defer rows.Close()
+	list := []string{}
+	for rows.Next() {
+		var name string
+		if e = rows.Scan(&name); e != nil {
+			return nil, e
+		}
+		list = append(list, name)
+	}
+	return list, rows.Err()
+}
+func (s Store) Pin(ctx context.Context, id, name string, on bool) error {
+	q := "DELETE FROM ai_shortlist WHERE provider=$1 AND model=$2"
+	if on {
+		q = "INSERT INTO ai_shortlist(provider,model) VALUES($1,$2) ON CONFLICT DO NOTHING"
+	}
+	_, err := s.ExecContext(ctx, q, id, name)
+	return err
 }

@@ -85,6 +85,14 @@ func TestPostgresScheduler(t *testing.T) {
 	for range 2 {
 		check(store.Migrate(ctx, nil))
 	}
+	check(store.Pin(ctx, "openrouter", "vendor/example", true))
+	check(store.Pin(ctx, "openrouter", "vendor/example", true))
+	pins, err := store.Pins(ctx, "openrouter")
+	check(err)
+	if len(pins) != 1 {
+		t.Fatal("shortlist not idempotent")
+	}
+	check(store.Pin(ctx, "openrouter", "vendor/example", false))
 	models, err := store.Models(ctx)
 	check(err)
 	if len(models) != len(Aliases) {
@@ -116,7 +124,19 @@ func TestPostgresScheduler(t *testing.T) {
 	if len(runs) != 1 || runs[0].Trigger != "cron" {
 		t.Fatal("cron deduplication failed")
 	}
+	all, err := store.AllTasks(ctx)
+	check(err)
+	if len(all) != 1 || all[0].Enabled || store.DeleteTask(ctx, id) == nil {
+		t.Fatal("disabled task lifecycle")
+	}
+	check(store.Enable(ctx, id))
 	check(s.Cancel(ctx, runs[0].ID))
+	check(store.DeleteTask(ctx, id))
+	history, err := store.Runs(ctx, runs[0].ID)
+	check(err)
+	if len(history) != 1 || history[0].TaskID != id {
+		t.Fatal("lost task history")
+	}
 	task.Cron = ""
 	id, err = store.Create(ctx, task)
 	check(err)

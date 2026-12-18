@@ -41,3 +41,7 @@ ALTER TABLE ai_task_runs DROP CONSTRAINT IF EXISTS ai_task_runs_output_text_chec
  ADD COLUMN IF NOT EXISTS provider text,
  ADD COLUMN IF NOT EXISTS initial_provider text;
 CREATE TABLE IF NOT EXISTS ai_verified(provider text PRIMARY KEY, fingerprint text NOT NULL, verified_at timestamptz NOT NULL);
+
+ALTER TABLE ai_models ADD COLUMN IF NOT EXISTS key_profile text NOT NULL DEFAULT '';
+CREATE TABLE IF NOT EXISTS ai_shortlist(provider text NOT NULL, model text NOT NULL, PRIMARY KEY(provider,model));
+ALTER TABLE ai_task_runs ADD COLUMN IF NOT EXISTS deleted_task_id bigint, ALTER COLUMN task_id DROP NOT NULL;

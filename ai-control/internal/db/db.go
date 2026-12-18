@@ -21,6 +21,7 @@ var plane string
 type Store struct{ *sql.DB }
 
 type Task struct {
+	Enabled  bool     `json:"enabled"`
 	Mode     string   `json:"execution_mode"`
 	Sources  []string `json:"context_sources"`
 	Delivery string   `json:"delivery"`
@@ -91,7 +92,11 @@ VALUES($1,$2,$3,$4,$5,$6,$7,$8,$4,$9,$10) RETURNING id`, t.Name, t.Class, t.Mode
 }
 
 func (s Store) Tasks(ctx context.Context, scheduled bool) ([]Task, error) {
-	rows, err := s.QueryContext(ctx, `SELECT id,name,class,model,execution_mode,cron,event,timeout_seconds,prompt,context_sources,delivery,execution_mode FROM ai_tasks WHERE enabled AND (NOT $1::boolean OR cron<>'') ORDER BY id`, scheduled)
+	return s.listTasks(ctx, scheduled, false)
+}
+func (s Store) AllTasks(ctx context.Context) ([]Task, error) { return s.listTasks(ctx, false, true) }
+func (s Store) listTasks(ctx context.Context, scheduled, all bool) ([]Task, error) {
+	rows, err := s.QueryContext(ctx, `SELECT id,name,class,model,execution_mode,cron,event,timeout_seconds,prompt,context_sources,delivery,execution_mode,enabled FROM ai_tasks WHERE (enabled OR $2) AND (NOT $1::boolean OR cron<>'') ORDER BY id`, scheduled, all)
 	if err != nil {
 		return nil, err
 	}
@@ -99,7 +104,7 @@ func (s Store) Tasks(ctx context.Context, scheduled bool) ([]Task, error) {
 	list := []Task{}
 	for rows.Next() {
 		var t Task
-		if err := rows.Scan(&t.ID, &t.Name, &t.Class, &t.Model, &t.Runner, &t.Cron, &t.Event, &t.Timeout, &t.Prompt, jsonColumn{&t.Sources}, &t.Delivery, &t.Mode); err != nil {
+		if err := rows.Scan(&t.ID, &t.Name, &t.Class, &t.Model, &t.Runner, &t.Cron, &t.Event, &t.Timeout, &t.Prompt, jsonColumn{&t.Sources}, &t.Delivery, &t.Mode, &t.Enabled); err != nil {
 			return nil, err
 		}
 		list = append(list, t)
@@ -169,7 +174,7 @@ func (s Store) RunSummaries(ctx context.Context) ([]Run, error) {
 }
 
 func (s Store) queryRuns(ctx context.Context, id int64, full bool) ([]Run, error) {
-	rows, err := s.QueryContext(ctx, `SELECT id,task_id,trigger_type,status,created_at,started_at,finished_at,
+	rows, err := s.QueryContext(ctx, `SELECT id,coalesce(task_id,deleted_task_id),trigger_type,status,created_at,started_at,finished_at,
  CASE WHEN $2 THEN output_text END,error_text,duration_ms,model_used,requested_model,fallback_triggered,fallback_reason,context_sources_used,tokens_in,tokens_out
 FROM ai_task_runs WHERE $1::bigint=0 OR id=$1 ORDER BY id DESC LIMIT 100`, id, full)
 	if err != nil {
@@ -185,4 +190,27 @@ FROM ai_task_runs WHERE $1::bigint=0 OR id=$1 ORDER BY id DESC LIMIT 100`, id, f
 		list = append(list, r)
 	}
 	return list, rows.Err()
+}
+
+func (s Store) Enable(ctx context.Context, id int64) error {
+	return s.QueryRowContext(ctx, "UPDATE ai_tasks SET enabled=true WHERE id=$1 RETURNING id", id).Scan(&id)
+}
+
+// Lock the parent before detaching completed history so concurrent enqueues cannot orphan work.
+func (s Store) DeleteTask(ctx context.Context, id int64) error {
+	tx, err := s.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = tx.QueryRowContext(ctx, "SELECT id FROM ai_tasks WHERE id=$1 FOR UPDATE", id).Scan(&id); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "UPDATE ai_task_runs SET deleted_task_id=task_id,task_id=NULL WHERE task_id=$1 AND status NOT IN ('running','queued')", id); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "DELETE FROM ai_tasks WHERE id=$1", id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

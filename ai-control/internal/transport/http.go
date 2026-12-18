@@ -50,6 +50,9 @@ func (a Auth) Do(ctx context.Context, method, url string, in, out any) error {
 		req.Header.Set("Authorization", "Bearer "+a.Bearer)
 	}
 	resp, err := client.Do(req)
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err != nil {
 		return ErrUpstream
 	}
@@ -63,6 +66,9 @@ func (a Auth) Do(ctx context.Context, method, url string, in, out any) error {
 		return status
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 12<<20+1))
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err != nil || len(data) > 12<<20 || (out != nil && json.Unmarshal(data, out) != nil) {
 		return ErrUpstream
 	}

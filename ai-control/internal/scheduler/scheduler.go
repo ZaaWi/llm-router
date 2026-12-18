@@ -129,7 +129,10 @@ func (s *Scheduler) Run(ctx context.Context) {
 				case "failed":
 					message = err.Error()
 				case "timed_out":
-					message = fmt.Sprintf("Task deadline exceeded after %d seconds.", t.Timeout)
+					message = "Model deadline exceeded."
+					if run.Err() != nil {
+						message = fmt.Sprintf("Task deadline exceeded after %d seconds.", t.Timeout)
+					}
 				case "cancelled":
 					message = "Run cancelled."
 				}
@@ -159,6 +162,9 @@ func outcome(ctx context.Context, err error) string {
 		return "timed_out"
 	case context.Canceled:
 		return "cancelled"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timed_out"
 	}
 	if err != nil {
 		return "failed"

@@ -29,6 +29,9 @@ func plane(mux *http.ServeMux, s *scheduler.Scheduler) {
 	provider := func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		id := r.PathValue("provider")
+		if strings.HasSuffix(r.URL.Path, "/stats") {
+			id = "openrouter"
+		}
 		if id != "" && providers.Env[id] == "" && id != "ollama" && id != "opencode" {
 			w.WriteHeader(404)
 			return
@@ -39,7 +42,7 @@ func plane(mux *http.ServeMux, s *scheduler.Scheduler) {
 			changes.Lock()
 			defer changes.Unlock()
 		}
-		if providers.Env[id] != "" || id == "" || strings.HasSuffix(r.URL.Path, "/stats") {
+		if (providers.Env[id] != "" || id == "" || strings.HasSuffix(r.URL.Path, "/stats")) && !strings.HasSuffix(r.URL.Path, "/pins") {
 			keys, e := runtimecfg.Keys(ctx)
 			if e != nil {
 				upstream(w, e)
@@ -47,22 +50,69 @@ func plane(mux *http.ServeMux, s *scheduler.Scheduler) {
 			}
 			client.Keys = keys
 		}
-		switch {
-		case save:
-			var in struct {
-				Key string `json:"key"`
+		if label := r.URL.Query().Get("profile"); label != "" {
+			var ok bool
+			client, ok = client.Use(id, label)
+			if !ok {
+				failure(w, 400, "invalid profile")
+				return
 			}
-			if providers.Env[id] == "" || !decode(w, r, &in) || len(in.Key) > 4096 || strings.ContainsAny(in.Key, " \r\n\t\x00") || in.Key == "" {
+		}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/pins"):
+			if providers.Env[id] == "" {
+				w.WriteHeader(404)
+				return
+			}
+			if save {
+				var in struct {
+					Model  string
+					Pinned bool
+				}
+				if !decode(w, r, &in) || !db.ValidID(in.Model) {
+					failure(w, 400, "invalid model")
+					return
+				}
+				reply(w, 200, true, s.Store.Pin(ctx, id, in.Model, in.Pinned))
+				return
+			}
+			list, e := s.Store.Pins(ctx, id)
+			reply(w, 200, list, e)
+		case save:
+			var in providers.Change
+			if providers.Env[id] == "" || !decode(w, r, &in) {
 				failure(w, 400, "invalid provider or key")
 				return
 			}
-			client.Keys[providers.Env[id]] = []byte(in.Key)
-			if e := runtimecfg.Save(ctx, client.Keys); e != nil {
+			if strings.HasSuffix(r.URL.Path, "/key") {
+				in.Label = client.Default(id)
+				in.Action = "rotate"
+				if in.Label == "" {
+					in.Label = "Original"
+					in.Action = "add"
+				}
+			}
+			rows, e := s.Store.Models(ctx)
+			if e != nil {
+				reply(w, 0, nil, e)
+				return
+			}
+			if e = client.Change(id, in, rows); e != nil {
+				failure(w, 409, e.Error())
+				return
+			}
+			if e = runtimecfg.Save(ctx, client.Keys); e != nil {
 				upstream(w, e)
 				return
 			}
-			v, e := client.Status(ctx, id, false)
-			reply(w, 200, map[string]any{"configured": v.Configured, "fingerprint": v.Fingerprint, "last_verified": v.Verified}, e)
+			reply(w, 200, true, nil)
+		case strings.HasSuffix(r.URL.Path, "/profiles"):
+			if providers.Env[id] == "" {
+				w.WriteHeader(404)
+				return
+			}
+			list, e := client.Profiles(ctx, id)
+			reply(w, 200, list, e)
 		case strings.HasSuffix(r.URL.Path, "/stats"):
 			v, e := client.Stats(ctx)
 			if e != nil {
@@ -71,7 +121,7 @@ func plane(mux *http.ServeMux, s *scheduler.Scheduler) {
 			}
 			reply(w, 200, v, nil)
 		case strings.HasSuffix(r.URL.Path, "/models"):
-			v, e := client.Models(ctx, id, r.URL.Query().Get("filter"))
+			v, e := client.Browse(ctx, id, r.URL.Query().Get("filter"))
 			if e != nil {
 				upstream(w, e)
 				return
@@ -94,7 +144,7 @@ func plane(mux *http.ServeMux, s *scheduler.Scheduler) {
 			reply(w, 200, list, nil)
 		}
 	}
-	for _, pattern := range []string{"GET /v1/providers", "PUT /v1/providers/{provider}/key", "POST /v1/providers/{provider}/check", "GET /v1/providers/openrouter/stats", "GET /v1/providers/{provider}/models"} {
+	for _, pattern := range []string{"GET /v1/providers/{provider}/profiles", "PUT /v1/providers/{provider}/profiles", "GET /v1/providers/{provider}/pins", "PUT /v1/providers/{provider}/pins", "GET /v1/providers", "PUT /v1/providers/{provider}/key", "POST /v1/providers/{provider}/check", "GET /v1/providers/openrouter/stats", "GET /v1/providers/{provider}/models"} {
 		mux.HandleFunc(pattern, provider)
 	}
 	mux.HandleFunc("GET /v1/context-sources", func(w http.ResponseWriter, r *http.Request) {
@@ -143,6 +193,17 @@ func plane(mux *http.ServeMux, s *scheduler.Scheduler) {
 		if !scheduler.Event.MatchString(m.Alias) && !(strings.HasPrefix(m.Alias, "opencode/") && scheduler.Event.MatchString(strings.TrimPrefix(m.Alias, "opencode/")) && (m.Runtime == "opencode" || r.Method == "DELETE")) {
 			failure(w, 400, "invalid alias")
 			return
+		}
+		if m.Profile != "" {
+			keys, err := runtimecfg.Keys(ctx)
+			if err != nil {
+				upstream(w, err)
+				return
+			}
+			if _, ok := (providers.Client{Keys: keys}).Use(m.Provider, m.Profile); !ok {
+				failure(w, 400, "invalid key profile")
+				return
+			}
 		}
 		if e = s.Store.Change(ctx, r.Method, m); e != nil {
 			failure(w, 409, "alias missing, duplicated or referenced")

@@ -11,6 +11,7 @@ import (
 	"github.com/zaawi/llm-router/ai-control/internal/config"
 	"github.com/zaawi/llm-router/ai-control/internal/db"
 	"github.com/zaawi/llm-router/ai-control/internal/opencode"
+	"github.com/zaawi/llm-router/ai-control/internal/providers"
 	"github.com/zaawi/llm-router/ai-control/internal/scheduler"
 	"net/http"
 	"os"
@@ -110,10 +111,10 @@ func Render(models []db.Model) (obj, obj) {
 			p["api_base"] = config.Local
 		case "openrouter":
 			p["model"] = "openrouter/" + m.Upstream
-			p["api_key"] = "os.environ/OPENROUTER_API_KEY"
+			p["api_key"] = "os.environ/" + providers.Reference(m.Provider, m.Profile)
 		case "nvidia":
 			p["model"] = "nvidia_nim/" + m.Upstream
-			p["api_key"] = "os.environ/NVIDIA_NIM_API_KEY"
+			p["api_key"] = "os.environ/" + providers.Reference(m.Provider, m.Profile)
 		}
 		if m.Budget > 0 {
 			p["max_budget"] = m.Budget
@@ -153,8 +154,22 @@ func Apply(ctx context.Context, models []db.Model) error {
 
 // Bootstrap existing installations before the first operator mutation.
 func Bootstrap(ctx context.Context, s db.Store) error {
-	if _, err := Keys(ctx); err != nil {
+	data, err := Keys(ctx)
+	if err != nil {
 		return err
+	}
+	changed := false
+	for id, env := range providers.Env {
+		if len(data[env]) > 0 && len(data[env+"_DEFAULT"]) == 0 {
+			data[env+"_DEFAULT"] = []byte("Original")
+			data[providers.Reference(id, "Original")] = data[env]
+			changed = true
+		}
+	}
+	if changed {
+		if err = Save(ctx, data); err != nil {
+			return err
+		}
 	}
 	models, e := s.Models(ctx)
 	if e != nil {

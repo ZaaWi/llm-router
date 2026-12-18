@@ -29,7 +29,7 @@ var sessionID = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
 func (c Client) Run(ctx context.Context, provider, model, prompt string) (string, error) {
 	var s struct{ ID string }
-	if err := c.Auth.Do(ctx, "POST", c.Base+"/session", struct{}{}, &s); err != nil {
+	if err := c.Auth.Do(ctx, "POST", c.Base+"/session", map[string]string{"title": "AI task"}, &s); err != nil {
 		return "", err
 	}
 	if !sessionID.MatchString(s.ID) {
@@ -111,7 +111,8 @@ func Generate(aliases, free []string) map[string]any {
 			}
 		}
 		result["model"] = "gateway/" + preferred
-		result["small_model"] = "gateway/" + preferred
 	}
+	// Background model calls would escape task deadlines and routing policy.
+	result["agent"] = map[string]any{"title": map[string]bool{"disable": true}, "summary": map[string]bool{"disable": true}}
 	return result
 }

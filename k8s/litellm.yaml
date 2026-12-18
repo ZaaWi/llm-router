@@ -57,12 +57,9 @@ spec:
             - name: LITELLM_INFERENCE_KEY
               valueFrom:
                 secretKeyRef: {name: ai-control, key: LITELLM_INFERENCE_KEY}
-            - name: OPENROUTER_API_KEY
-              valueFrom:
-                secretKeyRef: {name: ai-provider-keys, key: OPENROUTER_API_KEY, optional: true}
-            - name: NVIDIA_NIM_API_KEY
-              valueFrom:
-                secretKeyRef: {name: ai-provider-keys, key: NVIDIA_NIM_API_KEY, optional: true}
+          envFrom:
+            - secretRef:
+                name: ai-provider-keys
           volumeMounts:
             - name: config
               mountPath: /app/config.yaml
