@@ -41,10 +41,24 @@ spec:
           resources:
             requests: {cpu: 25m, memory: 32Mi}
             limits: {cpu: 250m, memory: 96Mi}
+          volumeMounts:
+            - name: profiles
+              mountPath: /etc/mcp-profiles
+              readOnly: true
           env:
+            - name: MCP_PROFILES_FILE
+              value: /etc/mcp-profiles/mcp-profiles.json
             - name: MCP_READONLY_TOKEN
               valueFrom:
                 secretKeyRef: {name: mcp-readonly, key: MCP_READONLY_TOKEN}
+      volumes:
+        - name: profiles
+          configMap:
+            name: ai-opencode
+            optional: true
+            items:
+              - key: mcp-profiles.json
+                path: mcp-profiles.json
 ---
 apiVersion: v1
 kind: Service

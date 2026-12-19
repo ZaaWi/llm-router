@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -332,5 +334,91 @@ func TestPodLogsBoundsAndRedaction(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), `"tool":"get_pod_logs"`) || strings.Contains(logs.String(), "first line") {
 		t.Fatal("structured logging exposed log body or omitted tool name")
+	}
+}
+
+func TestProfileEndpoints(t *testing.T) {
+	server := newService(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.RequestURI() != "/api/status/summary" {
+			t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL)
+		}
+		fmt.Fprint(w, `{"sampled_at":123}`)
+	}, io.Discard)
+	profile := func(name string) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.URL.Path = "/mcp/" + name
+			server.Handler().ServeHTTP(w, r)
+		})
+	}
+	const list = `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+	if res := post(profile("missing"), list); res.Code != 404 {
+		t.Fatalf("unknown profile: %d %s", res.Code, res.Body)
+	}
+	h := profile("observability")
+	res := post(h, list)
+	var reply struct {
+		Result struct{ Tools []tools.Definition }
+	}
+	if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &reply) != nil {
+		t.Fatalf("discovery: %d %s", res.Code, res.Body)
+	}
+	want := map[string]bool{tools.Summary: true, tools.Overview: true, tools.Alerts: true, tools.PodLogs: true}
+	for _, tool := range reply.Result.Tools {
+		if !want[tool.Name] {
+			t.Errorf("unexpected tool %s", tool.Name)
+		}
+		delete(want, tool.Name)
+	}
+	if len(want) != 0 {
+		t.Errorf("missing tools %v", want)
+	}
+
+	// A disallowed call must still fail with invalid params when all slots are busy.
+	for range cap(server.active) {
+		server.active <- struct{}{}
+	}
+	res = call(h, tools.Cudy, "{}")
+	if res.Code != 200 || !strings.Contains(res.Body.String(), `"code":-32602`) {
+		t.Fatalf("blocked tool: %d %s", res.Code, res.Body)
+	}
+	<-server.active
+	if _, failed, _ := result(t, call(h, tools.Summary, "{}")); failed {
+		t.Fatal("allowed tool failed")
+	}
+}
+
+func TestReloadedProfileLogLimit(t *testing.T) {
+	server := newService(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("tail") != "2" {
+			t.Errorf("unexpected log limit: %s", r.URL)
+		}
+		fmt.Fprint(w, `{"logs":"first\nsecond\nthird","truncated":false}`)
+	}, io.Discard)
+	server.profileFile = filepath.Join(t.TempDir(), "profiles.json")
+	writeConfig := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(server.profileFile, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeConfig(`{"custom":{"allowed_tools":["get_pod_logs"],"max_pod_log_lines":2,"revision":"one"}}`)
+	version := "one"
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.URL.Path = "/mcp/custom"
+		r.Header.Set("X-MCP-Profile-Revision", version)
+		server.Handler().ServeHTTP(w, r)
+	})
+	args := `{"namespace":"backops","pod":"demo","tail":50}`
+	output, failed, _ := result(t, call(h, tools.PodLogs, args))
+	if failed || strings.Contains(output, "third") || !strings.Contains(output, `"truncated":true`) {
+		t.Fatal(output)
+	}
+	writeConfig(`{"custom":{"allowed_tools":[],"max_pod_log_lines":0,"revision":"two"}}`)
+	if res := call(h, tools.PodLogs, args); res.Code != 503 {
+		t.Fatalf("stale revision: %d %s", res.Code, res.Body)
+	}
+	version = "two"
+	if res := call(h, tools.PodLogs, args); !strings.Contains(res.Body.String(), `"code":-32602`) {
+		t.Fatal(res.Body)
 	}
 }

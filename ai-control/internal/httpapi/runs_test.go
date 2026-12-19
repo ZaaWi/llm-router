@@ -115,7 +115,7 @@ func TestAsyncAgentRuns(t *testing.T) {
 	}
 	progress := db.OpenCodeEvent{Type: "step-finish"}
 	in, out := int64(7), int64(3)
-	check(store.OpenCodeProgress(ctx, orphan, "ses_orphan", &progress, &in, &out))
+	check(store.OpenCodeProgress(ctx, orphan, "ses_orphan", &progress, &in, &out, nil))
 	queued := enqueue(taskPath(taskID))
 	check(store.RecoverRuns(ctx))
 	for _, id := range []int64{orphan, queued} {

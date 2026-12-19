@@ -27,6 +27,7 @@ func upstream(w http.ResponseWriter, err error) {
 }
 func plane(mux *http.ServeMux, s *scheduler.Scheduler, zenCatalogURL string) {
 	var changes sync.Mutex
+	profileRoutes(mux, s, &changes)
 	provider := func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		id := r.PathValue("provider")
@@ -104,10 +105,7 @@ func plane(mux *http.ServeMux, s *scheduler.Scheduler, zenCatalogURL string) {
 					reply(w, 0, nil, err)
 					return
 				}
-				free, err := s.Store.Pins(ctx, id)
-				if err == nil {
-					err = runtimecfg.ApplyOpenCode(ctx, rows, free)
-				}
+				err = reconcileProfiles(r, s)
 				if err != nil {
 					failure(w, 503, "Model access saved but OpenCode reconciliation failed. Re-save to retry.")
 					return
@@ -211,7 +209,12 @@ func plane(mux *http.ServeMux, s *scheduler.Scheduler, zenCatalogURL string) {
 		}
 		if r.Method == "GET" {
 			if strings.HasSuffix(r.URL.Path, ".json") {
-				_, o := runtimecfg.Render(rows, free)
+				profiles, e := s.Store.MCPProfiles(ctx, 0)
+				if e != nil {
+					reply(w, 0, nil, e)
+					return
+				}
+				_, o := runtimecfg.Render(rows, free, profiles...)
 				reply(w, 200, o, nil)
 				return
 			}
@@ -267,7 +270,11 @@ func plane(mux *http.ServeMux, s *scheduler.Scheduler, zenCatalogURL string) {
 		}
 		next, e := s.Store.Models(ctx)
 		if e == nil {
-			e = runtimecfg.Apply(ctx, next, free)
+			var profiles []db.MCPProfile
+			profiles, e = s.Store.MCPProfiles(ctx, 0)
+			if e == nil {
+				e = runtimecfg.Apply(ctx, next, free, profiles)
+			}
 		}
 		if e != nil {
 			failure(w, 503, "Alias saved but runtime reconciliation failed. Re-save to retry.")
@@ -279,6 +286,8 @@ func plane(mux *http.ServeMux, s *scheduler.Scheduler, zenCatalogURL string) {
 		mux.HandleFunc(p, models)
 	}
 	task := func(w http.ResponseWriter, r *http.Request, id int64) {
+		changes.Lock()
+		defer changes.Unlock()
 		var t db.Task
 		if !decode(w, r, &t) || t.ID != 0 && t.ID != id || t.Mode != "" && t.Runner != "" && t.Mode != t.Runner {
 			w.WriteHeader(400)
@@ -293,6 +302,9 @@ func plane(mux *http.ServeMux, s *scheduler.Scheduler, zenCatalogURL string) {
 		rows, e := s.Store.Models(r.Context())
 		if e != nil {
 			reply(w, 0, nil, e)
+			return
+		}
+		if !resolveProfiles(w, r, s, &t) {
 			return
 		}
 		if !scheduler.Valid(t, rows) || db.Clean(t.Prompt) != t.Prompt || db.Clean(t.Name) != t.Name {

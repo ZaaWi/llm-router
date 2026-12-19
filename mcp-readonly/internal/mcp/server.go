@@ -12,6 +12,8 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -30,6 +32,7 @@ type Server struct {
 	tokenHash   [32]byte
 	tools       tools.Set
 	definitions []tools.Definition
+	profileFile string
 	redactor    sanitize.Redactor
 	log         *slog.Logger
 	active      chan struct{}
@@ -46,6 +49,7 @@ func New(token string, set tools.Set, logger *slog.Logger) (*Server, error) {
 		tokenHash:   sha256.Sum256([]byte(token)),
 		tools:       set,
 		definitions: definitions,
+		profileFile: os.Getenv("MCP_PROFILES_FILE"),
 		redactor:    sanitize.New(token),
 		log:         logger,
 		active:      make(chan struct{}, 8),
@@ -67,6 +71,13 @@ func (s *Server) Handler() http.Handler {
 	})
 	mux.HandleFunc("GET /metrics", s.metrics.serve)
 	mux.HandleFunc("/mcp", s.serve)
+	mux.HandleFunc("POST /mcp/{profile}", s.serve)
+	mux.HandleFunc("GET /internal/tools", func(w http.ResponseWriter, r *http.Request) {
+		if s.authenticate(w, r) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(s.definitions)
+		}
+	})
 	return mux
 }
 
@@ -109,22 +120,25 @@ func protocolSupported(version string) bool {
 }
 
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	auth := r.Header.Values("Authorization")
-	if len(auth) != 1 || !s.authorized(auth[0]) {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="mcp-readonly"`)
-		reject(w, http.StatusUnauthorized, nil, -32001, "Unauthorized")
-		return
-	}
-	// This endpoint is server-to-server. Browser origins are never trusted.
-	if len(r.Header.Values("Origin")) != 0 {
-		reject(w, http.StatusForbidden, nil, -32003, "Origin forbidden")
+	if !s.authenticate(w, r) {
 		return
 	}
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		reject(w, http.StatusMethodNotAllowed, nil, -32600, "Method not allowed")
+		return
+	}
+	profile, ok, err := s.profile(r.PathValue("profile"))
+	if err != nil {
+		reject(w, http.StatusServiceUnavailable, nil, -32000, "Profiles unavailable")
+		return
+	}
+	if !ok {
+		reject(w, http.StatusNotFound, nil, -32602, "Unknown profile")
+		return
+	}
+	if revision := r.Header.Get("X-MCP-Profile-Revision"); revision != "" && revision != profile.Revision {
+		reject(w, http.StatusServiceUnavailable, nil, -32000, "Profile revision unavailable")
 		return
 	}
 	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
@@ -175,12 +189,35 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	case "ping":
 		write(w, http.StatusOK, req.ID, struct{}{}, nil)
 	case "tools/list":
-		write(w, http.StatusOK, req.ID, map[string]any{"tools": s.definitions}, nil)
+		definitions := make([]tools.Definition, 0, len(s.definitions))
+		for _, definition := range s.definitions {
+			if slices.Contains(profile.Tools, definition.Name) {
+				definitions = append(definitions, definition)
+			}
+		}
+		write(w, http.StatusOK, req.ID, map[string]any{"tools": definitions}, nil)
 	case "tools/call":
-		s.call(w, r, req)
+		s.call(w, r, req, profile)
 	default:
 		reject(w, http.StatusOK, req.ID, -32601, "Method not found")
 	}
+}
+
+func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) bool {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	auth := r.Header.Values("Authorization")
+	if len(auth) != 1 || !s.authorized(auth[0]) {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="mcp-readonly"`)
+		reject(w, http.StatusUnauthorized, nil, -32001, "Unauthorized")
+		return false
+	}
+	// This endpoint is server-to-server. Browser origins are never trusted.
+	if len(r.Header.Values("Origin")) != 0 {
+		reject(w, http.StatusForbidden, nil, -32003, "Origin forbidden")
+		return false
+	}
+	return true
 }
 
 func (s *Server) authorized(header string) bool {
@@ -217,7 +254,7 @@ type toolResult struct {
 	IsError bool      `json:"isError,omitempty"`
 }
 
-func (s *Server) call(w http.ResponseWriter, r *http.Request, req request) {
+func (s *Server) call(w http.ResponseWriter, r *http.Request, req request, profile profile) {
 	start := time.Now()
 	name, code := "unknown", ""
 	status, size, redactions := 0, 0, 0
@@ -248,6 +285,11 @@ func (s *Server) call(w http.ResponseWriter, r *http.Request, req request) {
 		return
 	}
 	name = params.Name
+	if !slices.Contains(profile.Tools, name) {
+		code = "profile_denied"
+		reject(w, http.StatusOK, req.ID, -32602, "Tool not allowed by profile")
+		return
+	}
 	select {
 	case s.active <- struct{}{}:
 		defer func() { <-s.active }()
@@ -258,7 +300,7 @@ func (s *Server) call(w http.ResponseWriter, r *http.Request, req request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 8500*time.Millisecond)
 	defer cancel()
-	value, upstreamStatus, err := s.tools.Call(ctx, name, params.Arguments)
+	value, upstreamStatus, err := s.tools.Call(ctx, name, params.Arguments, profile.LogLimit)
 	status = upstreamStatus
 	switch {
 	case errors.Is(err, tools.ErrArguments):
@@ -287,4 +329,41 @@ func (s *Server) call(w http.ResponseWriter, r *http.Request, req request) {
 		size = len(encoded)
 		write(w, http.StatusOK, req.ID, json.RawMessage(encoded), nil)
 	}
+}
+
+type profile struct {
+	Tools    []string `json:"allowed_tools"`
+	LogLimit int      `json:"max_pod_log_lines"`
+	Revision string   `json:"revision"`
+}
+
+func (s *Server) profile(name string) (profile, bool, error) {
+	full := profile{LogLimit: 100}
+	for _, definition := range s.definitions {
+		full.Tools = append(full.Tools, definition.Name)
+	}
+	// Keep the legacy endpoint as an alias for the built-in profile.
+	if name == "" {
+		name = "full_readonly"
+	}
+	profiles := map[string]profile{
+		"full_readonly":   full,
+		"observability":   {Tools: []string{tools.Summary, tools.Overview, tools.Alerts, tools.PodLogs}, LogLimit: 50},
+		"network_sensors": {Tools: []string{tools.Cudy, tools.Sensors}, LogLimit: 0},
+	}
+	if s.profileFile != "" {
+		raw, err := os.ReadFile(s.profileFile)
+		if err == nil {
+			profiles = nil
+			err = json.Unmarshal(raw, &profiles)
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return profile{}, false, err
+		}
+	}
+	p, ok := profiles[name]
+	if !ok && name == "full_readonly" {
+		return full, true, nil
+	}
+	return p, ok, nil
 }

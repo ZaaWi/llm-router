@@ -65,6 +65,9 @@ spec:
             - name: OPENCODE_SERVER_PASSWORD
               valueFrom:
                 secretKeyRef: {name: opencode-server, key: OPENCODE_SERVER_PASSWORD}
+            - name: MCP_READONLY_TOKEN
+              valueFrom:
+                secretKeyRef: {name: mcp-readonly, key: MCP_READONLY_TOKEN, optional: true}
             - name: OPENCODE_MCP_READONLY_URL
               value: http://mcp-readonly.llm-router.svc.cluster.local:8080/mcp
             - name: OPENCODE_FREE_MODELS

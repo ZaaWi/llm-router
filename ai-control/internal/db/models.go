@@ -47,7 +47,7 @@ func (s Store) Change(ctx context.Context, method string, m Model) error {
 	return s.QueryRowContext(ctx, q+" RETURNING alias", m.Alias, m.Runtime, m.Provider, m.Upstream, m.Class, m.Timeout, m.Budget, m.Fallback, m.Enabled, m.Profile).Scan(&m.Alias)
 }
 func (s Store) Update(ctx context.Context, t Task) error {
-	return s.QueryRowContext(ctx, "UPDATE ai_tasks SET name=$2,class=$3,model=$4,runner=$5,execution_mode=$5,prompt=$6,cron=$7,event=$8,timeout_seconds=$9,context_sources=$10,delivery=$11 WHERE id=$1 RETURNING id", t.ID, t.Name, t.Class, t.Model, t.Runner, t.Prompt, t.Cron, t.Event, t.Timeout, array(t.Sources), t.Delivery).Scan(&t.ID)
+	return s.QueryRowContext(ctx, "UPDATE ai_tasks SET name=$2,class=$3,model=$4,runner=$5,execution_mode=$5,prompt=$6,cron=$7,event=$8,timeout_seconds=$9,context_sources=$10,delivery=$11,mcp_profile_id=$12,context_profile_id=$13 WHERE id=$1 RETURNING id", t.ID, t.Name, t.Class, t.Model, t.Runner, t.Prompt, t.Cron, t.Event, t.Timeout, array(t.Sources), t.Delivery, t.MCPProfileID, t.ContextProfileID).Scan(&t.ID)
 }
 func array(v []string) string {
 	if v == nil {
@@ -66,6 +66,8 @@ type OpenCodeEvent struct {
 }
 
 type Trace struct {
+	MCPProfileName  string         `json:"mcp_profile_name,omitempty"`
+	MCPTools        []string       `json:"mcp_tools_used"`
 	OpenCodeSession string         `json:"opencode_session_id,omitempty"`
 	OpenCodeEvent   *OpenCodeEvent `json:"opencode_last_event,omitempty"`
 	Requested       *string        `json:"requested_model"`

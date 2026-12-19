@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zaawi/llm-router/ai-control/internal/db"
 	"github.com/zaawi/llm-router/ai-control/internal/transport"
 )
 
@@ -488,15 +489,25 @@ func TestGenerateRemoteMCP(t *testing.T) {
 	const endpoint = "http://mcp-readonly.llm-router.svc.cluster.local:8080/mcp"
 	t.Setenv("OPENCODE_MCP_READONLY_URL", endpoint)
 	t.Setenv("MCP_READONLY_TOKEN", "local-test-sentinel")
-	generated := Generate(nil, nil)
+	p := db.MCPProfile{Name: "observability", AllowedTools: []string{"get_cluster_summary"}}
+	generated := Generate(nil, nil, p)
 	b, err := json.Marshal(generated["mcp"])
 	if err != nil {
 		t.Fatal(err)
 	}
-	const expected = `{"homelab":{"enabled":true,"headers":{"Authorization":"Bearer {env:MCP_READONLY_TOKEN}"},"oauth":false,"timeout":10000,"type":"remote","url":"` + endpoint + `"}}`
+	expected := `{"mcp_observability":{"enabled":true,"headers":{"Authorization":"Bearer {env:MCP_READONLY_TOKEN}","X-MCP-Profile-Revision":"` + p.Revision() + `"},"oauth":false,"timeout":10000,"type":"remote","url":"` + endpoint + `/observability"}}`
 	if string(b) != expected {
 		t.Fatalf("unexpected MCP config: %s", b)
 	}
+	agents := generated["agent"].(map[string]any)
+	permission := func(name string) map[string]string {
+		return agents[name].(map[string]any)["permission"].(map[string]string)
+	}
+	const tool = "mcp_observability_get_cluster_summary"
+	if permission(agentName(&p))[tool] != "allow" || permission(agentName(nil))[tool] != "" || permission(agentName(nil))["*"] != "deny" {
+		t.Fatal("MCP visibility does not follow the selected profile")
+	}
+
 	permissions := generated["permission"].(map[string]any)
 	for _, name := range []string{"bash", "external_directory"} {
 		if permissions[name] != "deny" {

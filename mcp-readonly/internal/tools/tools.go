@@ -79,7 +79,7 @@ type Set struct {
 	Client *upstream.Client
 }
 
-func (s Set) Call(ctx context.Context, name string, raw json.RawMessage) (any, int, error) {
+func (s Set) Call(ctx context.Context, name string, raw json.RawMessage, logLimit int) (any, int, error) {
 	switch name {
 	case Overview:
 		if _, _, err := integerArgument(raw, ""); err != nil {
@@ -87,7 +87,7 @@ func (s Set) Call(ctx context.Context, name string, raw json.RawMessage) (any, i
 		}
 		return fetch[clusterOverview](ctx, s.Client, s.Labops+"/api/overview")
 	case PodLogs:
-		return s.podLogs(ctx, raw)
+		return s.podLogs(ctx, raw, logLimit)
 	case Summary:
 		if _, _, err := integerArgument(raw, ""); err != nil {
 			return nil, 0, err

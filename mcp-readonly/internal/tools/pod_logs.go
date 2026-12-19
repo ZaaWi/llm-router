@@ -21,11 +21,13 @@ type podLogResponse struct {
 	Truncated bool   `json:"truncated"`
 }
 
-func (s Set) podLogs(ctx context.Context, raw json.RawMessage) (any, int, error) {
+func (s Set) podLogs(ctx context.Context, raw json.RawMessage, limit int) (any, int, error) {
 	query, tail, err := podLogArguments(raw)
-	if err != nil {
-		return nil, 0, err
+	if err != nil || limit < 1 {
+		return nil, 0, ErrArguments
 	}
+	tail = min(tail, limit)
+	query.Set("tail", strconv.Itoa(tail))
 	response, status, err := fetch[podLogResponse](ctx, s.Client, s.Labops+"/api/internal/pods/logs?"+query.Encode())
 	if err != nil {
 		return nil, status, err

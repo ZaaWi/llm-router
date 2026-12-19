@@ -3,6 +3,7 @@ package runtimecfg
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -92,7 +93,7 @@ func Save(ctx context.Context, data map[string][]byte) error {
 func restart(ctx context.Context, name string) error {
 	return kube(ctx, "/apis/apps/v1/namespaces/llm-router/deployments/"+name, obj{"spec": obj{"template": obj{"metadata": obj{"annotations": obj{"ai-control/reloaded": time.Now().UTC().Format(time.RFC3339Nano)}}}}}, nil)
 }
-func Render(models []db.Model, free []string) (obj, obj) {
+func Render(models []db.Model, free []string, profiles ...db.MCPProfile) (obj, obj) {
 	list := []obj{}
 	gateway := []string{}
 	fallbacks := []map[string][]string{}
@@ -133,10 +134,10 @@ func Render(models []db.Model, free []string) (obj, obj) {
 	if len(fallbacks) > 0 {
 		router["fallbacks"] = fallbacks
 	}
-	return obj{"model_list": list, "router_settings": router, "litellm_settings": obj{"drop_params": true, "set_verbose": false, "turn_off_message_logging": true}, "general_settings": obj{"master_key": "os.environ/LITELLM_MASTER_KEY", "store_model_in_db": true, "allow_client_side_credentials": false, "disable_spend_logs": true, "disable_master_key_return": true}}, opencode.Generate(gateway, free)
+	return obj{"model_list": list, "router_settings": router, "litellm_settings": obj{"drop_params": true, "set_verbose": false, "turn_off_message_logging": true}, "general_settings": obj{"master_key": "os.environ/LITELLM_MASTER_KEY", "store_model_in_db": true, "allow_client_side_credentials": false, "disable_spend_logs": true, "disable_master_key_return": true}}, opencode.Generate(gateway, free, profiles...)
 }
-func Apply(ctx context.Context, models []db.Model, free []string) error {
-	l, o := Render(models, free)
+func Apply(ctx context.Context, models []db.Model, free []string, profiles []db.MCPProfile) error {
+	l, o := Render(models, free, profiles...)
 	lb, _ := json.Marshal(l)
 	ob, _ := json.Marshal(o)
 	if e := kube(ctx, core+"configmaps/litellm-config", obj{"data": obj{"config.yaml": string(lb)}}, nil); e != nil {
@@ -145,20 +146,33 @@ func Apply(ctx context.Context, models []db.Model, free []string) error {
 	if e := restart(ctx, "litellm"); e != nil {
 		return e
 	}
-	return applyOpenCode(ctx, ob)
+	return applyOpenCode(ctx, ob, profiles)
 }
 
-func ApplyOpenCode(ctx context.Context, models []db.Model, free []string) error {
-	_, o := Render(models, free)
+func ApplyOpenCode(ctx context.Context, models []db.Model, free []string, profiles []db.MCPProfile) error {
+	_, o := Render(models, free, profiles...)
 	ob, _ := json.Marshal(o)
-	return applyOpenCode(ctx, ob)
+	return applyOpenCode(ctx, ob, profiles)
 }
 
-func applyOpenCode(ctx context.Context, ob []byte) error {
-	if e := kube(ctx, core+"configmaps/ai-opencode", obj{"apiVersion": "v1", "kind": "ConfigMap", "metadata": obj{"name": "ai-opencode", "namespace": "llm-router"}, "data": obj{"opencode.json": string(ob)}}, nil); e != nil {
+func profileRegistry(profiles []db.MCPProfile) string {
+	registry := map[string]obj{}
+	for _, p := range profiles {
+		registry[p.Name] = obj{"allowed_tools": p.AllowedTools, "max_pod_log_lines": p.MaxPodLogLines, "revision": p.Revision()}
+	}
+	raw, _ := json.Marshal(registry)
+	return string(raw)
+}
+
+func applyOpenCode(ctx context.Context, ob []byte, profiles []db.MCPProfile) error {
+	if e := kube(ctx, core+"configmaps/ai-opencode", obj{"apiVersion": "v1", "kind": "ConfigMap", "metadata": obj{"name": "ai-opencode", "namespace": "llm-router"}, "data": obj{"opencode.json": string(ob), "mcp-profiles.json": profileRegistry(profiles)}}, nil); e != nil {
 		return e
 	}
-	return restart(ctx, "opencode")
+	// A stable annotation makes reconciliation and metadata-only edits idempotent.
+	revision := fmt.Sprintf("%x", sha256.Sum256(ob))
+	return kube(ctx, "/apis/apps/v1/namespaces/llm-router/deployments/opencode", obj{
+		"spec": obj{"template": obj{"metadata": obj{"annotations": obj{"ai-control/opencode-config": revision}}}},
+	}, nil)
 }
 
 // Bootstrap existing installations before the first operator mutation.
@@ -188,20 +202,18 @@ func Bootstrap(ctx context.Context, s db.Store) error {
 	if e != nil {
 		return e
 	}
-	l, o := Render(models, free)
-	for path, want := range map[string]struct {
-		key  string
-		spec obj
-	}{"litellm-config": {"config.yaml", l}, "ai-opencode": {"opencode.json", o}} {
-		var current struct{ Data map[string]string }
-		e := kube(ctx, core+"configmaps/"+path, nil, &current)
-		if e != nil && !errors.Is(e, os.ErrNotExist) {
-			return e
-		}
-		desired, _ := json.Marshal(want.spec)
-		if current.Data[want.key] != string(desired) {
-			return Apply(ctx, models, free)
-		}
+	profiles, e := s.MCPProfiles(ctx, 0)
+	if e != nil {
+		return e
 	}
-	return nil
+	l, _ := Render(models, free, profiles...)
+	var current struct{ Data map[string]string }
+	if e = kube(ctx, core+"configmaps/litellm-config", nil, &current); e != nil {
+		return e
+	}
+	desired, _ := json.Marshal(l)
+	if current.Data["config.yaml"] != string(desired) {
+		return Apply(ctx, models, free, profiles)
+	}
+	return ApplyOpenCode(ctx, models, free, profiles)
 }

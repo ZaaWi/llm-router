@@ -10,6 +10,7 @@ import (
 	"github.com/zaawi/llm-router/ai-control/internal/sources"
 	"github.com/zaawi/llm-router/ai-control/internal/transport"
 	"log"
+	"slices"
 	"strings"
 	"time"
 )
@@ -32,8 +33,14 @@ func allowed(t db.Task, models []db.Model) bool {
 	if t.Class == "A" && (t.Runner != "chat" || t.Delivery == "signal" || t.Delivery == "both") {
 		return false
 	}
+	if t.MCPProfileID != nil && (t.MCP == nil || t.Runner != "agent" || t.Class != "B") {
+		return false
+	}
+	if t.ContextProfileID != nil && (t.Context == nil || len(t.Sources) != 0) {
+		return false
+	}
 	seen := map[string]bool{}
-	for _, id := range t.Sources {
+	for _, id := range contextSources(t) {
 		src := sources.Registry[id]
 		if src == nil || seen[id] || src.DataClass() < t.Class {
 			return false
@@ -57,6 +64,23 @@ func allowed(t db.Task, models []db.Model) bool {
 		m = Lookup(models, *m.Fallback)
 	}
 	return false
+}
+
+func contextSources(t db.Task) []string {
+	if t.Context != nil {
+		return t.Context.Sources
+	}
+	return t.Sources
+}
+
+func mergeTools(base, newTools []string) []string {
+	combined := slices.Clone(base)
+	for _, tool := range newTools {
+		if !slices.Contains(combined, tool) {
+			combined = append(combined, tool)
+		}
+	}
+	return combined
 }
 
 // Task calls bypass LiteLLM's public fallback group so every attempt is observable.
@@ -85,8 +109,10 @@ func (s *Scheduler) attempt(ctx context.Context, runID int64, t db.Task, m db.Mo
 		}
 		agent := s.Router.Agent
 		agent.Usage = usage
+		agent.Profile = t.MCP
+		agent.ToolsUsed = func(tools []string) { v.MCPTools = mergeTools(v.MCPTools, tools) }
 		if runID != 0 {
-			baseIn, baseOut := v.In, v.Out
+			baseIn, baseOut, baseTools := v.In, v.Out, v.MCPTools
 			agent.Progress = func(ctx context.Context, p opencode.Progress) {
 				in, out := baseIn, baseOut
 				if p.HasTokens {
@@ -98,7 +124,7 @@ func (s *Scheduler) attempt(ctx context.Context, runID int64, t db.Task, m db.Mo
 				}
 				record, stop := context.WithTimeout(ctx, time.Second)
 				defer stop()
-				if err := s.Store.OpenCodeProgress(record, runID, p.Session, p.Event, in, out); err != nil && ctx.Err() == nil {
+				if err := s.Store.OpenCodeProgress(record, runID, p.Session, p.Event, in, out, mergeTools(baseTools, p.Tools)); err != nil && ctx.Err() == nil {
 					log.Printf("run %d progress recording failed", runID)
 				}
 			}
@@ -127,7 +153,7 @@ func (s *Scheduler) execute(ctx context.Context, runID int64, t db.Task) (string
 		return "", t.Model, v, errors.New("task route unavailable or denied by policy")
 	}
 	snapshot := map[string]json.RawMessage{}
-	for _, id := range t.Sources {
+	for _, id := range contextSources(t) {
 		data, err := sources.Registry[id].Fetch(ctx, nil)
 		if err != nil {
 			return "", t.Model, v, fmt.Errorf("context %s: %w", id, err)

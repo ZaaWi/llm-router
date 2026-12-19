@@ -120,6 +120,8 @@ spec:
     - from:
         - podSelector:
             matchLabels: {app: opencode}
+        - podSelector:
+            matchLabels: {app: ai-control}
       ports:
         - {port: 8080, protocol: TCP}
   egress:
@@ -211,6 +213,11 @@ spec:
             matchLabels: {app.kubernetes.io/name: ollama}
       ports:
         - {port: 11434, protocol: TCP}
+    - to:
+        - podSelector:
+            matchLabels: {app: mcp-readonly}
+      ports:
+        - {port: 8080, protocol: TCP}
     - to:
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: backops}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -17,10 +18,12 @@ import (
 )
 
 type Client struct {
-	Usage    func(int64, int64)
-	Progress func(context.Context, Progress)
-	Base     string
-	Auth     transport.Auth
+	Usage     func(int64, int64)
+	ToolsUsed func([]string)
+	Profile   *db.MCPProfile
+	Progress  func(context.Context, Progress)
+	Base      string
+	Auth      transport.Auth
 }
 
 type Progress struct {
@@ -28,6 +31,7 @@ type Progress struct {
 	Event     *db.OpenCodeEvent
 	In, Out   int64
 	HasTokens bool
+	Tools     []string
 }
 
 func (c Client) Health(ctx context.Context) error {
@@ -40,9 +44,35 @@ func (c Client) Health(ctx context.Context) error {
 
 var sessionID = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
+// OpenCode caches failed MCP connections. A profile can initially be missing
+// while the MCP pod receives an updated ConfigMap projection.
+func (c Client) ensureMCP(ctx context.Context) error {
+	if c.Profile == nil || len(c.Profile.AllowedTools) == 0 {
+		return nil
+	}
+	name := serverName(c.Profile)
+	var statuses map[string]struct{ Status string }
+	check := func() bool {
+		return c.Auth.Do(ctx, "GET", c.Base+"/mcp", nil, &statuses) == nil && statuses[name].Status == "connected"
+	}
+	if check() {
+		return nil
+	}
+	if err := c.Auth.Do(ctx, "POST", c.Base+"/mcp/"+name+"/connect", nil, nil); err == nil && check() {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return errors.New("OpenCode tool profile connection unavailable")
+}
+
 func (c Client) Run(ctx context.Context, provider, model, prompt string) (string, string, *db.OpenCodeEvent, error) {
+	if err := c.ensureMCP(ctx); err != nil {
+		return "", "", nil, err
+	}
 	var s struct{ ID string }
-	if err := c.Auth.Do(ctx, "POST", c.Base+"/session", map[string]string{"title": "AI task"}, &s); err != nil {
+	if err := c.Auth.Do(ctx, "POST", c.Base+"/session", map[string]any{"title": "AI task", "permission": sessionRules(c.Profile)}, &s); err != nil {
 		return "", "", nil, fmt.Errorf("OpenCode session creation: %w", c.safeHTTPError(err))
 	}
 	if len(s.ID) > 128 || !sessionID.MatchString(s.ID) || c.Auth.Redact(s.ID) != s.ID {
@@ -99,6 +129,7 @@ func (c Client) Run(ctx context.Context, provider, model, prompt string) (string
 	}
 	err := c.Auth.Do(promptCtx, "POST", base+"/message", map[string]any{
 		"model": map[string]string{"providerID": provider, "modelID": model},
+		"agent": agentName(c.Profile),
 		"parts": []map[string]string{{"type": "text", "text": prompt}},
 	}, &reply)
 	var replyStepFinish bool
@@ -122,6 +153,7 @@ func (c Client) Run(ctx context.Context, provider, model, prompt string) (string
 	hadSSEStepTokens := res.sawStepTokens
 	last := res.last
 	for _, p := range reply.Parts {
+		c.recordTool(&res, p)
 		if d := c.toolEvent(p); blocked(d) || d != nil && (last == nil || last.Type == "step-finish" && d.Status == "error") {
 			last = d
 		} else if p.Type == "step-finish" && p.Tokens != nil {
@@ -132,6 +164,9 @@ func (c Client) Run(ctx context.Context, provider, model, prompt string) (string
 	}
 	if err == nil && reply.Info.Error == nil && !blocked(last) && replyStepFinish && (last == nil || last.Status != "error") {
 		last = &db.OpenCodeEvent{Type: "step-finish"}
+	}
+	if c.ToolsUsed != nil {
+		c.ToolsUsed(res.tools)
 	}
 	if c.Usage != nil {
 		if res.sawStepTokens {
@@ -271,7 +306,7 @@ func (c Client) safeHTTPError(err error) error {
 	return err
 }
 
-func Generate(aliases, free []string) map[string]any {
+func Generate(aliases, free []string, profiles ...db.MCPProfile) map[string]any {
 	models := map[string]any{}
 	for _, name := range aliases {
 		models[name] = map[string]string{"name": name}
@@ -293,14 +328,6 @@ func Generate(aliases, free []string) map[string]any {
 		enabled = append(enabled, "opencode")
 	}
 	result := map[string]any{"$schema": "https://opencode.ai/config.json", "enabled_providers": enabled, "provider": providers}
-	if url := os.Getenv("OPENCODE_MCP_READONLY_URL"); url != "" {
-		result["mcp"] = map[string]any{
-			"homelab": map[string]any{
-				"type": "remote", "url": url, "enabled": true, "oauth": false, "timeout": 10000,
-				"headers": map[string]string{"Authorization": "Bearer {env:MCP_READONLY_TOKEN}"},
-			},
-		}
-	}
 	result["permission"] = map[string]any{
 		"*": "allow", "bash": "deny", "external_directory": "deny", "doom_loop": "deny",
 		"question": "deny", "plan_enter": "deny", "plan_exit": "deny",
@@ -316,6 +343,72 @@ func Generate(aliases, free []string) map[string]any {
 		result["model"] = "gateway/" + preferred
 	}
 	// Background model calls would escape task deadlines and routing policy.
-	result["agent"] = map[string]any{"title": map[string]bool{"disable": true}, "summary": map[string]bool{"disable": true}}
+	agents := map[string]any{"title": map[string]bool{"disable": true}, "summary": map[string]bool{"disable": true}}
+	agents[agentName(nil)] = profileAgent(nil)
+	if url := strings.TrimRight(os.Getenv("OPENCODE_MCP_READONLY_URL"), "/"); url != "" {
+		servers := map[string]any{}
+		for i := range profiles {
+			p := &profiles[i]
+			agents[agentName(p)] = profileAgent(p)
+			servers[serverName(p)] = map[string]any{
+				"type": "remote", "url": url + "/" + p.Name, "enabled": true, "oauth": false, "timeout": 10000,
+				"headers": map[string]string{
+					"Authorization":          "Bearer {env:MCP_READONLY_TOKEN}",
+					"X-MCP-Profile-Revision": p.Revision(),
+				},
+			}
+		}
+		if len(servers) > 0 {
+			result["mcp"] = servers
+		}
+	}
+	result["agent"] = agents
 	return result
+}
+
+func serverName(p *db.MCPProfile) string { return "mcp_" + p.Name }
+func agentName(p *db.MCPProfile) string {
+	if p == nil {
+		return "ai-task-none"
+	}
+	return "ai-task-" + p.Name + "-" + p.Revision()
+}
+
+type permissionRule struct {
+	Permission string `json:"permission"`
+	Pattern    string `json:"pattern"`
+	Action     string `json:"action"`
+}
+
+func sessionRules(p *db.MCPProfile) []permissionRule {
+	rules := []permissionRule{{"*", "*", "deny"}, {"bash", "*", "deny"}, {"external_directory", "*", "deny"}}
+	if p != nil {
+		for _, tool := range p.AllowedTools {
+			rules = append(rules, permissionRule{serverName(p) + "_" + tool, "*", "allow"})
+		}
+	}
+	return rules
+}
+
+func profileAgent(p *db.MCPProfile) map[string]any {
+	permission := map[string]string{}
+	for _, rule := range sessionRules(p) {
+		permission[rule.Permission] = rule.Action
+	}
+	agent := map[string]any{"mode": "primary", "permission": permission}
+	if p != nil && p.SystemInstructions != "" {
+		agent["prompt"] = p.SystemInstructions
+	}
+	return agent
+}
+
+// Only completed calls to known profile tools enter the audit history.
+func (c Client) recordTool(r *watchResult, p part) {
+	if c.Profile == nil || p.Type != "tool" || p.State.Status != "completed" {
+		return
+	}
+	tool, ok := strings.CutPrefix(p.Tool, serverName(c.Profile)+"_")
+	if ok && slices.Contains(c.Profile.AllowedTools, tool) && !slices.Contains(r.tools, tool) {
+		r.tools = append(r.tools, tool)
+	}
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/zaawi/llm-router/ai-control/internal/db"
@@ -174,6 +175,7 @@ type watchResult struct {
 	in            int64
 	out           int64
 	sawStepTokens bool
+	tools         []string
 }
 
 func (r *watchResult) addStepTokens(id string, t *tokenUsage) {
@@ -231,6 +233,7 @@ func (c Client) watch(ctx context.Context, cancelPrompt context.CancelFunc, id s
 			if p.Part.SessionID != id {
 				continue
 			}
+			c.recordTool(&res, p.Part)
 			if d := c.toolEvent(p.Part); d != nil {
 				res.last = d
 				switch d.Status {
@@ -267,7 +270,7 @@ func (c Client) watch(ctx context.Context, cancelPrompt context.CancelFunc, id s
 			}
 		}
 		if c.Progress != nil && res.last != previous {
-			c.Progress(ctx, Progress{Session: id, Event: res.last, In: res.in, Out: res.out, HasTokens: res.sawStepTokens})
+			c.Progress(ctx, Progress{Session: id, Event: res.last, In: res.in, Out: res.out, HasTokens: res.sawStepTokens, Tools: slices.Clone(res.tools)})
 		}
 		if blocked(res.last) {
 			cancelPrompt()
