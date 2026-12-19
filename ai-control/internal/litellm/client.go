@@ -11,7 +11,7 @@ type Client struct {
 	Usage     func(int64, int64)
 }
 
-func (c Client) Chat(ctx context.Context, model, prompt string) (string, string, error) {
+func (c Client) Chat(ctx context.Context, model, prompt, system string) (string, string, error) {
 	var reply struct {
 		Usage *struct {
 			In  int64 `json:"prompt_tokens"`
@@ -20,9 +20,14 @@ func (c Client) Chat(ctx context.Context, model, prompt string) (string, string,
 		Model   string
 		Choices []struct{ Message struct{ Content string } }
 	}
+	messages := make([]map[string]string, 0, 2)
+	if system != "" {
+		messages = append(messages, map[string]string{"role": "system", "content": system})
+	}
+	messages = append(messages, map[string]string{"role": "user", "content": prompt})
 	err := (transport.Auth{Bearer: c.Key}).Do(ctx, "POST", c.Base+"/v1/chat/completions", map[string]any{
 		"model":    model,
-		"messages": []map[string]string{{"role": "user", "content": prompt}},
+		"messages": messages,
 	}, &reply)
 	if err != nil {
 		return "", model, err

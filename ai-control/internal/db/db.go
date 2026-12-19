@@ -25,26 +25,30 @@ var opencodeSchema string
 //go:embed 005_profiles.sql
 var profileSchema string
 
+//go:embed 006_task_system_instructions.sql
+var taskInstructions string
+
 type Store struct{ *sql.DB }
 
 type Task struct {
-	MCPProfileID     *int64          `json:"mcp_profile_id"`
-	ContextProfileID *int64          `json:"context_profile_id"`
-	MCP              *MCPProfile     `json:"-"`
-	Context          *ContextProfile `json:"-"`
-	Enabled          bool            `json:"enabled"`
-	Mode             string          `json:"execution_mode"`
-	Sources          []string        `json:"context_sources"`
-	Delivery         string          `json:"delivery"`
-	ID               int64           `json:"id"`
-	Name             string          `json:"name"`
-	Class            string          `json:"class"`
-	Model            string          `json:"model"`
-	Runner           string          `json:"runner"`
-	Prompt           string          `json:"prompt,omitempty"`
-	Cron             string          `json:"cron,omitempty"`
-	Event            string          `json:"event,omitempty"`
-	Timeout          int             `json:"timeout_seconds"`
+	MCPProfileID       *int64          `json:"mcp_profile_id"`
+	ContextProfileID   *int64          `json:"context_profile_id"`
+	MCP                *MCPProfile     `json:"-"`
+	Context            *ContextProfile `json:"-"`
+	Enabled            bool            `json:"enabled"`
+	Mode               string          `json:"execution_mode"`
+	Sources            []string        `json:"context_sources"`
+	Delivery           string          `json:"delivery"`
+	ID                 int64           `json:"id"`
+	Name               string          `json:"name"`
+	Class              string          `json:"class"`
+	Model              string          `json:"model"`
+	Runner             string          `json:"runner"`
+	SystemInstructions string          `json:"system_instructions"`
+	Prompt             string          `json:"prompt,omitempty"`
+	Cron               string          `json:"cron,omitempty"`
+	Event              string          `json:"event,omitempty"`
+	Timeout            int             `json:"timeout_seconds"`
 }
 
 type Run struct {
@@ -53,6 +57,7 @@ type Run struct {
 	Error    *string    `json:"error_text"`
 	Duration *int64     `json:"duration_ms"`
 	Model    *string    `json:"model_used"`
+	Provider string     `json:"provider,omitempty"`
 	ID       int64      `json:"id"`
 	TaskID   int64      `json:"task_id"`
 	TaskName string     `json:"task_name,omitempty"`
@@ -83,6 +88,7 @@ func (s Store) Migrate(ctx context.Context, free []string) error {
 	if firstProfiles {
 		script += "\n" + profileSchema
 	}
+	script += "\n" + taskInstructions
 	if fresh {
 		script = schema + "\n" + script
 	}
@@ -113,8 +119,8 @@ func (s Store) Create(ctx context.Context, t Task) (int64, error) {
 	if t.Delivery == "" {
 		t.Delivery = "history"
 	}
-	err := s.QueryRowContext(ctx, `INSERT INTO ai_tasks(name,class,model,runner,prompt,cron,event,timeout_seconds,execution_mode,context_sources,delivery,mcp_profile_id,context_profile_id)
-VALUES($1,$2,$3,$4,$5,$6,$7,$8,$4,$9,$10,$11,$12) RETURNING id`, t.Name, t.Class, t.Model, t.Runner, t.Prompt, t.Cron, t.Event, t.Timeout, array(t.Sources), t.Delivery, t.MCPProfileID, t.ContextProfileID).Scan(&id)
+	err := s.QueryRowContext(ctx, `INSERT INTO ai_tasks(name,class,model,runner,prompt,cron,event,timeout_seconds,execution_mode,context_sources,delivery,mcp_profile_id,context_profile_id,system_instructions)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$4,$9,$10,$11,$12,$13) RETURNING id`, t.Name, t.Class, t.Model, t.Runner, t.Prompt, t.Cron, t.Event, t.Timeout, array(t.Sources), t.Delivery, t.MCPProfileID, t.ContextProfileID, t.SystemInstructions).Scan(&id)
 	return id, err
 }
 
@@ -123,7 +129,7 @@ func (s Store) Tasks(ctx context.Context, scheduled bool) ([]Task, error) {
 }
 func (s Store) AllTasks(ctx context.Context) ([]Task, error) { return s.listTasks(ctx, false, true) }
 func (s Store) listTasks(ctx context.Context, scheduled, all bool) ([]Task, error) {
-	rows, err := s.QueryContext(ctx, `SELECT id,name,class,model,execution_mode,cron,event,timeout_seconds,prompt,context_sources,delivery,execution_mode,enabled,mcp_profile_id,context_profile_id FROM ai_tasks WHERE (enabled OR $2) AND (NOT $1::boolean OR cron<>'') ORDER BY id`, scheduled, all)
+	rows, err := s.QueryContext(ctx, `SELECT id,name,class,model,execution_mode,cron,event,timeout_seconds,prompt,context_sources,delivery,execution_mode,enabled,mcp_profile_id,context_profile_id,system_instructions FROM ai_tasks WHERE (enabled OR $2) AND (NOT $1::boolean OR cron<>'') ORDER BY id`, scheduled, all)
 	if err != nil {
 		return nil, err
 	}
@@ -131,7 +137,7 @@ func (s Store) listTasks(ctx context.Context, scheduled, all bool) ([]Task, erro
 	list := []Task{}
 	for rows.Next() {
 		var t Task
-		if err := rows.Scan(&t.ID, &t.Name, &t.Class, &t.Model, &t.Runner, &t.Cron, &t.Event, &t.Timeout, &t.Prompt, jsonColumn{&t.Sources}, &t.Delivery, &t.Mode, &t.Enabled, &t.MCPProfileID, &t.ContextProfileID); err != nil {
+		if err := rows.Scan(&t.ID, &t.Name, &t.Class, &t.Model, &t.Runner, &t.Cron, &t.Event, &t.Timeout, &t.Prompt, jsonColumn{&t.Sources}, &t.Delivery, &t.Mode, &t.Enabled, &t.MCPProfileID, &t.ContextProfileID, &t.SystemInstructions); err != nil {
 			return nil, err
 		}
 		list = append(list, t)
@@ -180,9 +186,9 @@ WHERE t.id=r.task_id AND r.id=(
  SELECT q.id FROM ai_task_runs q JOIN ai_tasks task ON task.id=q.task_id
  WHERE q.status='queued' AND ($1 OR task.execution_mode='chat')
  ORDER BY q.id LIMIT 1 FOR UPDATE OF q SKIP LOCKED)
-RETURNING r.id,t.id,t.name,t.class,t.model,t.execution_mode,t.prompt,t.cron,t.event,t.timeout_seconds,t.context_sources,t.delivery,t.mcp_profile_id,t.context_profile_id,
+RETURNING r.id,t.id,t.name,t.class,t.model,t.execution_mode,t.prompt,t.cron,t.event,t.timeout_seconds,t.context_sources,t.delivery,t.mcp_profile_id,t.context_profile_id,t.system_instructions,
  CASE WHEN m.id IS NULL THEN 'null'::jsonb ELSE to_jsonb(m) END,
- CASE WHEN c.id IS NULL THEN 'null'::jsonb ELSE to_jsonb(c) END`, allowAgent).Scan(&id, &t.ID, &t.Name, &t.Class, &t.Model, &t.Runner, &t.Prompt, &t.Cron, &t.Event, &t.Timeout, jsonColumn{&t.Sources}, &t.Delivery, &t.MCPProfileID, &t.ContextProfileID, jsonColumn{&t.MCP}, jsonColumn{&t.Context})
+ CASE WHEN c.id IS NULL THEN 'null'::jsonb ELSE to_jsonb(c) END`, allowAgent).Scan(&id, &t.ID, &t.Name, &t.Class, &t.Model, &t.Runner, &t.Prompt, &t.Cron, &t.Event, &t.Timeout, jsonColumn{&t.Sources}, &t.Delivery, &t.MCPProfileID, &t.ContextProfileID, &t.SystemInstructions, jsonColumn{&t.MCP}, jsonColumn{&t.Context})
 	return id, t, err
 }
 
@@ -240,7 +246,7 @@ func (s Store) RunSummaries(ctx context.Context) ([]Run, error) {
 
 func (s Store) queryRuns(ctx context.Context, id int64, full bool) ([]Run, error) {
 	rows, err := s.QueryContext(ctx, `SELECT id,coalesce(task_id,deleted_task_id),coalesce((SELECT name FROM ai_tasks WHERE id=r.task_id),''),trigger_type,status,created_at,started_at,finished_at,
- CASE WHEN $2 THEN output_text END,error_text,duration_ms,model_used,requested_model,fallback_triggered,fallback_reason,context_sources_used,tokens_in,tokens_out,coalesce(opencode_session_id,''),coalesce(opencode_last_event,'null'::jsonb),coalesce(mcp_profile_name,''),mcp_tools_used
+ CASE WHEN $2 THEN output_text END,error_text,duration_ms,model_used,coalesce(provider,''),requested_model,fallback_triggered,fallback_reason,context_sources_used,tokens_in,tokens_out,coalesce(opencode_session_id,''),coalesce(opencode_last_event,'null'::jsonb),coalesce(mcp_profile_name,''),mcp_tools_used
 FROM ai_task_runs r WHERE ($1::bigint=0 OR id=$1)
 AND ($2 OR status IN ('queued','running') OR id IN (
  SELECT id FROM ai_task_runs WHERE status NOT IN ('queued','running') ORDER BY id DESC LIMIT 100
@@ -253,7 +259,7 @@ ORDER BY id DESC LIMIT CASE WHEN $2 THEN 100 END`, id, full)
 	list := []Run{}
 	for rows.Next() {
 		var r Run
-		if err := rows.Scan(&r.ID, &r.TaskID, &r.TaskName, &r.Trigger, &r.Status, &r.Created, &r.Started, &r.Finished, &r.Output, &r.Error, &r.Duration, &r.Model, &r.Requested, &r.Triggered, &r.Reason, jsonColumn{&r.Sources}, &r.In, &r.Out, &r.OpenCodeSession, jsonColumn{&r.OpenCodeEvent}, &r.MCPProfileName, jsonColumn{&r.MCPTools}); err != nil {
+		if err := rows.Scan(&r.ID, &r.TaskID, &r.TaskName, &r.Trigger, &r.Status, &r.Created, &r.Started, &r.Finished, &r.Output, &r.Error, &r.Duration, &r.Model, &r.Provider, &r.Requested, &r.Triggered, &r.Reason, jsonColumn{&r.Sources}, &r.In, &r.Out, &r.OpenCodeSession, jsonColumn{&r.OpenCodeEvent}, &r.MCPProfileName, jsonColumn{&r.MCPTools}); err != nil {
 			return nil, err
 		}
 		list = append(list, r)

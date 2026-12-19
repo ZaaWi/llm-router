@@ -59,7 +59,7 @@ func main() {
 		Router: scheduler.Router{
 			Local:   litellm.Client{Base: config.Local},
 			Gateway: litellm.Client{Base: config.Gateway, Key: c.Inference},
-			Agent:   opencode.Client{Base: config.Agent, Auth: transport.Auth{User: c.Username, Password: c.Password}},
+			Agent:   opencode.Client{Base: config.Agent, StallTimeout: c.OpenCodeStallTimeout, Auth: transport.Auth{User: c.Username, Password: c.Password}},
 			Token:   c.Token,
 		},
 	}

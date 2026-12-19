@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 func failure(w http.ResponseWriter, code int, msg string) {
@@ -298,6 +299,10 @@ func plane(mux *http.ServeMux, s *scheduler.Scheduler, zenCatalogURL string) {
 		}
 		if t.Delivery == "" {
 			t.Delivery = "history"
+		}
+		if utf8.RuneCountInString(t.SystemInstructions) > 512 || db.Clean(t.SystemInstructions) != t.SystemInstructions {
+			failure(w, 400, "Invalid system instructions. Use up to 512 characters of clean text.")
+			return
 		}
 		rows, e := s.Store.Models(r.Context())
 		if e != nil {

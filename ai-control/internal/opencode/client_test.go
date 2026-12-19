@@ -42,8 +42,11 @@ func TestSession(t *testing.T) {
 			w.(http.Flusher).Flush()
 			<-r.Context().Done()
 		case "POST /session/ses_1/message":
-			var req struct{ Model map[string]string }
-			if json.NewDecoder(r.Body).Decode(&req) != nil || req.Model["providerID"] != "litellm" || req.Model["modelID"] != "hybrid-general" {
+			var req struct {
+				Model  map[string]string
+				System string
+			}
+			if json.NewDecoder(r.Body).Decode(&req) != nil || req.Model["providerID"] != "litellm" || req.Model["modelID"] != "hybrid-general" || req.System != "Keep answers brief." {
 				t.Error("wrong route")
 			}
 			w.Write([]byte(`{"parts":[{"type":"text","text":"ready"}]}`))
@@ -57,7 +60,7 @@ func TestSession(t *testing.T) {
 	if err := c.Health(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if text, id, _, err := c.Run(t.Context(), "litellm", "hybrid-general", "hello"); err != nil || text != "ready" || id != "ses_1" {
+	if text, id, _, err := c.Run(t.Context(), "litellm", "hybrid-general", "hello", "Keep answers brief."); err != nil || text != "ready" || id != "ses_1" {
 		t.Fatal("message failed")
 	}
 }
@@ -82,7 +85,7 @@ func TestTimeoutWhileConnectingEventStream(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	_, id, _, err := (Client{Base: srv.URL}).Run(ctx, "gateway", "route", "test")
+	_, id, _, err := (Client{Base: srv.URL}).Run(ctx, "gateway", "route", "test", "")
 	if id != "ses_connecting" || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected deadline for session awaiting stream connection, got id=%s err=%v", id, err)
 	}
@@ -154,7 +157,7 @@ func TestSessionFailureDiagnostics(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), timeout)
 			defer cancel()
-			_, id, last, err := (Client{Base: srv.URL}).Run(ctx, "gateway", "route", "test")
+			_, id, last, err := (Client{Base: srv.URL}).Run(ctx, "gateway", "route", "test", "")
 			if err == nil || id != "ses_test" || last == nil || last.Tool != "read" ||
 				last.Status != tc.status || last.Permission != tc.permission || last.Target != "/etc/…" {
 				t.Fatalf("missing or unsafe diagnostics: id=%s last=%+v err=%v", id, last, err)
@@ -255,7 +258,7 @@ func TestStructuredHTTPErrors(t *testing.T) {
 			}))
 			defer srv.Close()
 			c := Client{Base: srv.URL, Auth: transport.Auth{User: "u", Password: "super-secret-pass"}}
-			_, _, _, err := c.Run(t.Context(), "opencode", "qwen4-max-free", "hello")
+			_, _, _, err := c.Run(t.Context(), "opencode", "qwen4-max-free", "hello", "")
 			if err == nil {
 				t.Fatal("expected error")
 			}
@@ -394,7 +397,7 @@ func TestStepFinishAndIncrementalTokens(t *testing.T) {
 		defer srv.Close()
 		var inTotal, outTotal int64
 		c := Client{Base: srv.URL, Usage: func(in, out int64) { inTotal, outTotal = in, out }}
-		_, _, last, err := c.Run(t.Context(), "opencode", "big-pickle", "hi")
+		_, _, last, err := c.Run(t.Context(), "opencode", "big-pickle", "hi", "")
 		if err != nil || last == nil || last.Status != "error" || last.Tool != "read" {
 			t.Fatalf("expected read error event, got last=%+v err=%v", last, err)
 		}
@@ -425,7 +428,7 @@ func TestStepFinishAndIncrementalTokens(t *testing.T) {
 		}))
 		defer srv.Close()
 		c := Client{Base: srv.URL, Usage: func(in, out int64) { inTotal += in; outTotal += out }}
-		text, id, last, err := c.Run(t.Context(), "opencode", "big-pickle", "hi")
+		text, id, last, err := c.Run(t.Context(), "opencode", "big-pickle", "hi", "")
 		if err != nil || text != "done" || id != "ses_ok" {
 			t.Fatalf("unexpected run result: text=%q id=%q err=%v", text, id, err)
 		}
@@ -470,7 +473,7 @@ func TestStepFinishAndIncrementalTokens(t *testing.T) {
 		}))
 		defer srv.Close()
 		c := Client{Base: srv.URL, Usage: func(in, out int64) { inTotal += in; outTotal += out }}
-		_, _, last, err := c.Run(t.Context(), "opencode", "big-pickle", "hi")
+		_, _, last, err := c.Run(t.Context(), "opencode", "big-pickle", "hi", "")
 		if err == nil || last == nil || last.Status != "denied" || last.Permission != "bash" {
 			t.Fatalf("expected denied bash error, got last=%+v err=%v", last, err)
 		}
@@ -513,5 +516,121 @@ func TestGenerateRemoteMCP(t *testing.T) {
 		if permissions[name] != "deny" {
 			t.Errorf("%s should be denied with MCP enabled", name)
 		}
+	}
+}
+
+func TestProviderEventFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name, event, status, detail string
+	}{
+		{"retry refusal", `{"type":"session.status","properties":{"sessionID":"ses_test","status":{"type":"retry","message":"Free usage limit reached","attempt":2,"next":1780000000000,"action":{"provider":"opencode","title":"Usage limit","reason":"limit"}}}}`, "retry", "Free usage limit reached"},
+		{"session error", `{"type":"session.error","properties":{"sessionID":"ses_test","error":{"name":"ProviderAuthError","data":{"message":"Provider authentication failed"}}}}`, "error", "Provider authentication failed"},
+		{"message error", `{"type":"message.updated","properties":{"info":{"sessionID":"ses_test","error":{"name":"APIError","data":{"message":"Quota exceeded","statusCode":429,"isRetryable":true}}}}}`, "error", "Quota exceeded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started, aborted := make(chan struct{}), make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "POST /session":
+					fmt.Fprint(w, `{"id":"ses_test"}`)
+				case "GET /event":
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.(http.Flusher).Flush()
+					select {
+					case <-started:
+					case <-r.Context().Done():
+						return
+					}
+					fmt.Fprint(w, "data: "+`{"type":"message.part.updated","properties":{"part":{"sessionID":"ses_test","id":"p1","type":"step-start"}}}`+"\n\n")
+					fmt.Fprintf(w, "data: %s\n\n", tc.event)
+					w.(http.Flusher).Flush()
+					<-r.Context().Done()
+				case "POST /session/ses_test/message":
+					_, _ = io.Copy(io.Discard, r.Body)
+					close(started)
+					<-r.Context().Done()
+				case "POST /session/ses_test/abort":
+					close(aborted)
+				default:
+					t.Error("unexpected request")
+				}
+			}))
+			defer srv.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			_, _, last, err := (Client{Base: srv.URL}).Run(ctx, "opencode", "big-pickle", "test", "")
+			if err == nil || !strings.Contains(err.Error(), tc.detail) || last == nil || last.Status != tc.status || last.Message != tc.detail {
+				t.Fatalf("provider failure lost: %+v, %v", last, err)
+			}
+			if tc.status == "retry" && (last.Attempt == nil || *last.Attempt != 2 || last.Next == nil || *last.Next != 1780000000000 || last.Action == nil || last.Action.Title != "Usage limit") {
+				t.Fatalf("retry details lost: %+v", last)
+			}
+			select {
+			case <-aborted:
+			default:
+				t.Fatal("upstream session was not aborted")
+			}
+		})
+	}
+}
+
+func TestProgressStall(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		events []string
+		status string
+	}{
+		{"first progress", []string{`{"type":"server.heartbeat","properties":{}}`, `{"type":"message.part.delta","properties":{"sessionID":"ses_other","delta":"text"}}`}, "stalled"},
+		{"idle after deltas and recoverable retry", []string{
+			`{"type":"message.part.delta","properties":{"sessionID":"ses_test","delta":"text"}}`,
+			`{"type":"session.status","properties":{"sessionID":"ses_test","status":{"type":"retry","message":"Temporary overload","attempt":1,"next":1780000000000}}}`,
+		}, "retry"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/session":
+					fmt.Fprint(w, `{"id":"ses_test"}`)
+				case "/event":
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.(http.Flusher).Flush()
+					select {
+					case <-started:
+					case <-r.Context().Done():
+						return
+					}
+					for _, event := range tc.events {
+						fmt.Fprintf(w, "data: %s\n\n", event)
+					}
+					w.(http.Flusher).Flush()
+					ticker := time.NewTicker(10 * time.Millisecond)
+					defer ticker.Stop()
+					for {
+						select {
+						case <-r.Context().Done():
+							return
+						case <-ticker.C:
+							fmt.Fprint(w, "data: "+`{"type":"session.status","properties":{"sessionID":"ses_test","status":{"type":"busy"}}}`+"\n\n")
+							w.(http.Flusher).Flush()
+						}
+					}
+				case "/session/ses_test/message":
+					_, _ = io.Copy(io.Discard, r.Body)
+					close(started)
+					<-r.Context().Done()
+				case "/session/ses_test/abort":
+				default:
+					t.Error("unexpected request")
+				}
+			}))
+			defer srv.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			_, _, last, err := (Client{Base: srv.URL, StallTimeout: 120 * time.Millisecond}).Run(ctx, "opencode", "big-pickle", "test", "")
+			if err == nil || !strings.Contains(err.Error(), "no meaningful progress for 120ms") || last == nil || last.Status != tc.status {
+				t.Fatalf("unexpected stall result: %+v, %v", last, err)
+			}
+		})
 	}
 }

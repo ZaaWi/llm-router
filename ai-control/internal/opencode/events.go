@@ -4,12 +4,15 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"path"
 	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/zaawi/llm-router/ai-control/internal/db"
+	"github.com/zaawi/llm-router/ai-control/internal/transport"
 )
 
 type tokenUsage struct {
@@ -28,13 +31,33 @@ type part struct {
 	}
 }
 
+type assistantError struct {
+	Name string
+	Data struct {
+		Message     string
+		StatusCode  int
+		IsRetryable bool
+	}
+}
+
 type event struct {
 	Type       string
 	Properties struct {
-		SessionID, Permission string
-		Patterns              []string
-		Tool                  struct{ CallID string }
-		Part                  part
+		SessionID, Permission, Delta string
+		Error                        *assistantError
+		Info                         struct {
+			SessionID string
+			Error     *assistantError
+		}
+		Status struct {
+			Type, Message string
+			Attempt       *int
+			Next          *int64
+			Action        *db.OpenCodeRetryAction
+		}
+		Patterns []string
+		Tool     struct{ CallID string }
+		Part     part
 	}
 }
 
@@ -157,7 +180,7 @@ func Describe(d *db.OpenCodeEvent) string {
 	if d.Tool != "" {
 		msg += " · tool " + d.Tool
 	}
-	for _, field := range []string{d.Permission, d.Status, d.Target} {
+	for _, field := range []string{d.Permission, d.Status, d.Target, d.ErrorName, d.Message} {
 		if field != "" {
 			msg += " · " + field
 		}
@@ -171,6 +194,7 @@ func blocked(d *db.OpenCodeEvent) bool {
 
 type watchResult struct {
 	last          *db.OpenCodeEvent
+	failure       error
 	steps         map[string]tokenUsage
 	in            int64
 	out           int64
@@ -205,7 +229,7 @@ func (r *watchResult) addStepTokens(id string, t *tokenUsage) {
 	r.steps[id] = prev
 }
 
-func (c Client) watch(ctx context.Context, cancelPrompt context.CancelFunc, id string, ready chan<- error, stepFinished chan<- struct{}) watchResult {
+func (c Client) watch(ctx context.Context, cancelPrompt context.CancelFunc, id string, ready chan<- error, stepFinished, activity chan<- struct{}) watchResult {
 	body, err := c.Auth.Stream(ctx, c.Base+"/event")
 	if err != nil {
 		ready <- err
@@ -217,6 +241,8 @@ func (c Client) watch(ctx context.Context, cancelPrompt context.CancelFunc, id s
 	scanner.Buffer(make([]byte, 4096), 12<<20)
 	var res watchResult
 	calls := map[string]*db.OpenCodeEvent{}
+	partProgress := map[string]int{}
+	toolProgress := map[string]string{}
 	for scanner.Scan() {
 		data, ok := strings.CutPrefix(scanner.Text(), "data:")
 		if !ok {
@@ -228,6 +254,8 @@ func (c Client) watch(ctx context.Context, cancelPrompt context.CancelFunc, id s
 		}
 		p := e.Properties
 		previous := res.last
+		var next *db.OpenCodeEvent
+		var progressed bool
 		switch e.Type {
 		case "message.part.updated":
 			if p.Part.SessionID != id {
@@ -235,7 +263,9 @@ func (c Client) watch(ctx context.Context, cancelPrompt context.CancelFunc, id s
 			}
 			c.recordTool(&res, p.Part)
 			if d := c.toolEvent(p.Part); d != nil {
-				res.last = d
+				next = d
+				progressed = toolProgress[p.Part.CallID] != d.Status
+				toolProgress[p.Part.CallID] = d.Status
 				switch d.Status {
 				case "pending", "running":
 					calls[p.Part.CallID] = d
@@ -243,15 +273,26 @@ func (c Client) watch(ctx context.Context, cancelPrompt context.CancelFunc, id s
 					delete(calls, p.Part.CallID)
 				}
 			} else if p.Part.Type == "step-start" || p.Part.Type == "step-finish" {
-				res.last = &db.OpenCodeEvent{Type: p.Part.Type}
+				next = &db.OpenCodeEvent{Type: p.Part.Type}
+				step := p.Part.Type + ":" + p.Part.ID
+				progressed = partProgress[step] == 0
+				partProgress[step] = 1
 				if p.Part.Type == "step-finish" {
+					in, out := res.in, res.out
 					res.addStepTokens(p.Part.ID, p.Part.Tokens)
+					progressed = progressed || res.in != in || res.out != out
 					select {
 					case stepFinished <- struct{}{}:
 					default:
 					}
 				}
+			} else if p.Part.Type == "text" || p.Part.Type == "reasoning" {
+				length := len(p.Part.Text)
+				progressed = length > partProgress[p.Part.ID]
+				partProgress[p.Part.ID] = max(partProgress[p.Part.ID], length)
 			}
+		case "message.part.delta":
+			progressed = p.SessionID == id && p.Delta != ""
 		case "permission.asked", "question.asked":
 			if p.SessionID != id {
 				continue
@@ -263,19 +304,104 @@ func (c Client) watch(ctx context.Context, cancelPrompt context.CancelFunc, id s
 			if len(p.Patterns) > 0 && p.Permission == "external_directory" {
 				d.Target = target(p.Patterns[0], "")
 			}
-			res.last = d
-		case "session.error":
-			if p.SessionID == id && res.last == nil {
-				res.last = &db.OpenCodeEvent{Type: e.Type, Status: "error"}
+			next = d
+		case "session.status":
+			if p.SessionID != id || p.Status.Type != "retry" {
+				continue
 			}
+			next = &db.OpenCodeEvent{
+				Type: e.Type, Status: "retry", Message: c.safeErrorDetail(p.Status.Message),
+				Attempt: p.Status.Attempt, Next: p.Status.Next,
+			}
+			if action := p.Status.Action; action != nil {
+				next.Action = &db.OpenCodeRetryAction{
+					Reason: c.safeErrorDetail(action.Reason), Provider: c.name(action.Provider),
+					Title: c.safeErrorDetail(action.Title), Message: c.safeErrorDetail(action.Message),
+					Label: c.safeErrorDetail(action.Label),
+				}
+			}
+			if quotaRefusal(next.Message) || next.Action != nil && (quotaRefusal(next.Action.Message) || quotaRefusal(next.Action.Title)) {
+				res.failure = eventError(next)
+			}
+		case "session.error":
+			if p.SessionID != id {
+				continue
+			}
+			next = c.errorEvent(e.Type, p.Error)
+			if p.Error == nil || !p.Error.Data.IsRetryable || quotaRefusal(next.Message) {
+				res.failure = eventError(next)
+			}
+		case "message.updated":
+			if p.Info.SessionID != id || p.Info.Error == nil {
+				continue
+			}
+			next = c.errorEvent(e.Type, p.Info.Error)
+			if !p.Info.Error.Data.IsRetryable || quotaRefusal(next.Message) {
+				res.failure = eventError(next)
+			}
+		}
+		if progressed {
+			select {
+			case activity <- struct{}{}:
+			default:
+			}
+		}
+		if next != nil && (!diagnostic(res.last) || diagnostic(next) || blocked(next)) {
+			res.last = next
+		}
+		stop := res.failure != nil || blocked(res.last)
+		if stop {
+			cancelPrompt()
 		}
 		if c.Progress != nil && res.last != previous {
 			c.Progress(ctx, Progress{Session: id, Event: res.last, In: res.in, Out: res.out, HasTokens: res.sawStepTokens, Tools: slices.Clone(res.tools)})
 		}
-		if blocked(res.last) {
-			cancelPrompt()
+		if stop {
 			return res
 		}
 	}
 	return res
+}
+
+func diagnostic(event *db.OpenCodeEvent) bool {
+	return event != nil && (event.Type == "session.error" || event.Type == "message.updated" || event.Status == "retry")
+}
+
+func quotaRefusal(message string) bool {
+	message = strings.ToLower(message)
+	return strings.Contains(message, "free usage limit reached") ||
+		strings.Contains(message, "insufficient_quota") ||
+		strings.Contains(message, "quota exceeded") ||
+		strings.Contains(message, "exceeded your current quota")
+}
+
+func (c Client) errorEvent(eventType string, e *assistantError) *db.OpenCodeEvent {
+	d := &db.OpenCodeEvent{Type: eventType, Status: "error"}
+	if e != nil {
+		d.ErrorName = c.name(e.Name)
+		d.Message = c.safeErrorDetail(e.Data.Message)
+		d.StatusCode = e.Data.StatusCode
+	}
+	return d
+}
+
+func eventError(d *db.OpenCodeEvent) error {
+	msg := "OpenCode assistant error"
+	if d.Status == "retry" {
+		msg = "OpenCode provider refused the request"
+	}
+	if d.ErrorName != "" {
+		msg += " (" + d.ErrorName + ")"
+	}
+	detail := d.Message
+	if d.Action != nil && !quotaRefusal(detail) {
+		detail = firstNonEmpty(d.Action.Message, d.Action.Title, detail)
+	}
+	if detail != "" {
+		msg += ": " + detail
+	}
+	if d.StatusCode != 0 {
+		return fmt.Errorf("%w %s", transport.HTTPError(d.StatusCode), msg)
+	}
+	return errors.New(msg)
 }

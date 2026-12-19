@@ -129,7 +129,7 @@ func (s *Scheduler) attempt(ctx context.Context, runID int64, t db.Task, m db.Mo
 				}
 			}
 		}
-		out, session, event, err := agent.Run(ctx, p, id, t.Prompt)
+		out, session, event, err := agent.Run(ctx, p, id, t.Prompt, t.SystemInstructions)
 		if session != "" {
 			v.OpenCodeSession, v.OpenCodeEvent = session, event
 		}
@@ -140,7 +140,7 @@ func (s *Scheduler) attempt(ctx context.Context, runID int64, t db.Task, m db.Mo
 		c, id = s.Router.Local, m.Upstream
 	}
 	c.Usage = usage
-	out, _, err := c.Chat(ctx, id, t.Prompt)
+	out, _, err := c.Chat(ctx, id, t.Prompt, t.SystemInstructions)
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}

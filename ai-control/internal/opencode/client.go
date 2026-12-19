@@ -18,12 +18,13 @@ import (
 )
 
 type Client struct {
-	Usage     func(int64, int64)
-	ToolsUsed func([]string)
-	Profile   *db.MCPProfile
-	Progress  func(context.Context, Progress)
-	Base      string
-	Auth      transport.Auth
+	Usage        func(int64, int64)
+	ToolsUsed    func([]string)
+	Profile      *db.MCPProfile
+	Progress     func(context.Context, Progress)
+	Base         string
+	StallTimeout time.Duration
+	Auth         transport.Auth
 }
 
 type Progress struct {
@@ -67,7 +68,7 @@ func (c Client) ensureMCP(ctx context.Context) error {
 	return errors.New("OpenCode tool profile connection unavailable")
 }
 
-func (c Client) Run(ctx context.Context, provider, model, prompt string) (string, string, *db.OpenCodeEvent, error) {
+func (c Client) Run(ctx context.Context, provider, model, prompt, system string) (string, string, *db.OpenCodeEvent, error) {
 	if err := c.ensureMCP(ctx); err != nil {
 		return "", "", nil, err
 	}
@@ -79,11 +80,12 @@ func (c Client) Run(ctx context.Context, provider, model, prompt string) (string
 		return "", "", nil, transport.ErrUpstream
 	}
 	base := c.Base + "/session/" + s.ID
-	promptCtx, cancelPrompt := context.WithCancel(ctx)
-	defer cancelPrompt()
+	promptCtx, cancelPrompt := context.WithCancelCause(ctx)
+	defer cancelPrompt(nil)
 	streamCtx, stopStream := context.WithCancel(ctx)
 	ready := make(chan error, 1)
 	stepFinished := make(chan struct{}, 1)
+	activity := make(chan struct{}, 1)
 	done := make(chan watchResult, 1)
 	result := done
 	completed := false
@@ -101,7 +103,7 @@ func (c Client) Run(ctx context.Context, provider, model, prompt string) (string
 	if c.Progress != nil {
 		c.Progress(streamCtx, Progress{Session: s.ID})
 	}
-	go func() { done <- c.watch(streamCtx, cancelPrompt, s.ID, ready, stepFinished) }()
+	go func() { done <- c.watch(streamCtx, func() { cancelPrompt(nil) }, s.ID, ready, stepFinished, activity) }()
 	timer := time.NewTimer(3 * time.Second)
 	defer timer.Stop()
 	select {
@@ -117,21 +119,46 @@ func (c Client) Run(ctx context.Context, provider, model, prompt string) (string
 	var reply struct {
 		Info struct {
 			Tokens *struct{ Input, Output int64 }
-			Error  *struct {
-				Name string
-				Data struct {
-					Message    string
-					StatusCode int
-				}
-			}
+			Error  *assistantError
 		}
 		Parts []part
 	}
-	err := c.Auth.Do(promptCtx, "POST", base+"/message", map[string]any{
+	timeout := c.StallTimeout
+	if timeout <= 0 {
+		timeout = config.DefaultOpenCodeStallTimeout
+	}
+	stalled := fmt.Errorf("OpenCode stalled: no meaningful progress for %s", timeout)
+	go func() {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		for {
+			select {
+			case <-activity:
+				timer.Reset(timeout)
+			case <-timer.C:
+				select {
+				case <-activity:
+					timer.Reset(timeout)
+				default:
+					cancelPrompt(stalled)
+					return
+				}
+			case <-promptCtx.Done():
+				return
+			}
+		}
+	}()
+	payload := map[string]any{
 		"model": map[string]string{"providerID": provider, "modelID": model},
 		"agent": agentName(c.Profile),
 		"parts": []map[string]string{{"type": "text", "text": prompt}},
-	}, &reply)
+	}
+	if system != "" {
+		payload["system"] = system
+	}
+	err := c.Auth.Do(promptCtx, "POST", base+"/message", payload, &reply)
+	cause := context.Cause(promptCtx)
+	cancelPrompt(nil)
 	var replyStepFinish bool
 	for _, p := range reply.Parts {
 		if p.Type == "step-finish" {
@@ -162,7 +189,7 @@ func (c Client) Run(ctx context.Context, provider, model, prompt string) (string
 			}
 		}
 	}
-	if err == nil && reply.Info.Error == nil && !blocked(last) && replyStepFinish && (last == nil || last.Status != "error") {
+	if err == nil && reply.Info.Error == nil && !blocked(last) && replyStepFinish && !diagnostic(last) && (last == nil || last.Status != "error") {
 		last = &db.OpenCodeEvent{Type: "step-finish"}
 	}
 	if c.ToolsUsed != nil {
@@ -175,27 +202,27 @@ func (c Client) Run(ctx context.Context, provider, model, prompt string) (string
 			c.Usage(reply.Info.Tokens.Input, reply.Info.Tokens.Output)
 		}
 	}
-	if err != nil || blocked(last) {
-		if blocked(last) {
-			return "", s.ID, last, errors.New("OpenCode tool blocked by headless permission policy")
-		}
-		if last == nil {
-			last = &db.OpenCodeEvent{Type: "session.message", Status: "pending"}
-		}
-		return "", s.ID, last, c.safeHTTPError(err)
+	if blocked(last) {
+		return "", s.ID, last, errors.New("OpenCode tool blocked by headless permission policy")
 	}
-	if e := reply.Info.Error; e != nil {
-		msg := "OpenCode assistant error"
-		if name := c.name(e.Name); name != "" {
-			msg += " (" + name + ")"
+	if res.failure != nil {
+		return "", s.ID, res.last, res.failure
+	}
+	if err != nil {
+		err = c.safeHTTPError(err)
+		if cause == stalled {
+			err = stalled
+			if !diagnostic(last) {
+				last = &db.OpenCodeEvent{Type: "session.message", Status: "stalled", Message: stalled.Error()}
+			}
+		} else if !diagnostic(last) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			last = &db.OpenCodeEvent{Type: "session.message", Status: "error", Message: c.safeErrorDetail(err.Error())}
 		}
-		if detail := c.safeErrorDetail(e.Data.Message); detail != "" {
-			msg += ": " + detail
-		}
-		if e.Data.StatusCode != 0 {
-			return "", s.ID, last, fmt.Errorf("%w %s", transport.HTTPError(e.Data.StatusCode), msg)
-		}
-		return "", s.ID, last, errors.New(msg)
+		return "", s.ID, last, err
+	}
+	if reply.Info.Error != nil {
+		last = c.errorEvent("message.updated", reply.Info.Error)
+		return "", s.ID, last, eventError(last)
 	}
 	var text string
 	for _, p := range reply.Parts {
@@ -395,11 +422,7 @@ func profileAgent(p *db.MCPProfile) map[string]any {
 	for _, rule := range sessionRules(p) {
 		permission[rule.Permission] = rule.Action
 	}
-	agent := map[string]any{"mode": "primary", "permission": permission}
-	if p != nil && p.SystemInstructions != "" {
-		agent["prompt"] = p.SystemInstructions
-	}
-	return agent
+	return map[string]any{"mode": "primary", "permission": permission}
 }
 
 // Only completed calls to known profile tools enter the audit history.

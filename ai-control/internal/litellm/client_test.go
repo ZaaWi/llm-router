@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +27,13 @@ func TestClient(t *testing.T) {
 			w.WriteHeader(403)
 			w.Write([]byte("sensitive upstream response"))
 		case "/v1/chat/completions":
+			want := []any{map[string]any{"role": "user", "content": "hello"}}
+			if in["model"] != "busy" {
+				want = append([]any{map[string]any{"role": "system", "content": "Keep answers brief."}}, want...)
+			}
+			if !reflect.DeepEqual(in["messages"], want) {
+				t.Errorf("unexpected messages: %#v", in["messages"])
+			}
 			if in["model"] == "busy" {
 				http.Error(w, "private diagnostic", 429)
 				return
@@ -39,10 +47,10 @@ func TestClient(t *testing.T) {
 	ctx := t.Context()
 	c := Client{Base: srv.URL, Key: "mock"}
 	a := Admin{Base: srv.URL, Key: "mock"}
-	if got, model, err := c.Chat(ctx, "hybrid-general", "hello"); err != nil || got != "ok" || model != "actual" {
+	if got, model, err := c.Chat(ctx, "hybrid-general", "hello", "Keep answers brief."); err != nil || got != "ok" || model != "actual" {
 		t.Error("chat failed")
 	}
-	if _, _, err := c.Chat(ctx, "busy", "hello"); err == nil || err.Error() != "Upstream HTTP 429 (Too Many Requests)." {
+	if _, _, err := c.Chat(ctx, "busy", "hello", ""); err == nil || err.Error() != "Upstream HTTP 429 (Too Many Requests)." {
 		t.Error("unsafe or missing status")
 	}
 	if err := a.CreateCredential(ctx, "test", "openrouter", "mock"); err != nil {
@@ -68,7 +76,7 @@ func TestOllamaDisconnect(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { _, _, err := (Client{Base: srv.URL}).Chat(ctx, "local", "test"); done <- err }()
+	go func() { _, _, err := (Client{Base: srv.URL}).Chat(ctx, "local", "test", ""); done <- err }()
 	select {
 	case <-started:
 	case <-time.After(time.Second):

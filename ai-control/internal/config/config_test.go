@@ -3,6 +3,7 @@ package config
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestConfig(t *testing.T) {
@@ -13,9 +14,19 @@ func TestConfig(t *testing.T) {
 	t.Setenv("LITELLM_MASTER_KEY", "")
 	t.Setenv("OPENCODE_FREE_MODELS", "one-free, two-free")
 	t.Setenv("OPENCODE_MAX_CONCURRENT_RUNS", "")
-	if c, err := Load(); err != nil || len(c.Free) != 2 || c.MaxAgentRuns != 1 {
+	t.Setenv("OPENCODE_STALL_TIMEOUT", "")
+	if c, err := Load(); err != nil || len(c.Free) != 2 || c.MaxAgentRuns != 1 || c.OpenCodeStallTimeout != 90*time.Second {
 		t.Fatal("valid config rejected")
 	}
+	t.Setenv("OPENCODE_STALL_TIMEOUT", "15s")
+	if c, err := Load(); err != nil || c.OpenCodeStallTimeout != 15*time.Second {
+		t.Fatal("configured stall timeout rejected")
+	}
+	t.Setenv("OPENCODE_STALL_TIMEOUT", "-1s")
+	if _, err := Load(); err == nil {
+		t.Fatal("negative stall timeout accepted")
+	}
+	t.Setenv("OPENCODE_STALL_TIMEOUT", "")
 	t.Setenv("OPENCODE_MAX_CONCURRENT_RUNS", "2")
 	if c, err := Load(); err != nil || c.MaxAgentRuns != 2 {
 		t.Fatal("configured agent concurrency rejected")

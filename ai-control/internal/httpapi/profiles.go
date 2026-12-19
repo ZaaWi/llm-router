@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
@@ -40,8 +41,9 @@ func profileDBError(w http.ResponseWriter, err error) {
 }
 
 type toolDefinition struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	Annotations json.RawMessage `json:"annotations,omitempty"`
 }
 
 func profileRoutes(mux *http.ServeMux, s *scheduler.Scheduler, changes *sync.Mutex) {
@@ -85,8 +87,7 @@ func profileRoutes(mux *http.ServeMux, s *scheduler.Scheduler, changes *sync.Mut
 		case mcp:
 			var p db.MCPProfile
 			if !decode(w, r, &p) || p.ID != 0 && p.ID != id || !profileMetadata(p.Name, p.Description) ||
-				len(p.SystemInstructions) > 512 || strings.Contains(p.SystemInstructions, "{env:") || strings.Contains(p.SystemInstructions, "{file:") ||
-				db.Clean(p.SystemInstructions) != p.SystemInstructions || p.MaxPodLogLines < 0 || p.MaxPodLogLines > 100 ||
+				p.MaxPodLogLines < 0 || p.MaxPodLogLines > 100 ||
 				slices.Contains(p.AllowedTools, "get_pod_logs") != (p.MaxPodLogLines > 0) {
 				failure(w, 400, "Invalid profile name, metadata or pod log limit.")
 				return
