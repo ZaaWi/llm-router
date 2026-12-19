@@ -11,10 +11,12 @@ import (
 )
 
 const (
-	Summary = "get_cluster_summary"
-	Alerts  = "get_watchdog_alerts"
-	Cudy    = "get_cudy_status"
-	Sensors = "get_sensors"
+	Summary  = "get_cluster_summary"
+	Overview = "get_cluster_overview"
+	PodLogs  = "get_pod_logs"
+	Alerts   = "get_watchdog_alerts"
+	Cudy     = "get_cudy_status"
+	Sensors  = "get_sensors"
 )
 
 var ErrArguments = errors.New("invalid tool arguments")
@@ -29,13 +31,18 @@ type Definition struct {
 type schema struct {
 	Type                 string              `json:"type"`
 	Properties           map[string]property `json:"properties"`
+	Required             []string            `json:"required,omitempty"`
 	AdditionalProperties bool                `json:"additionalProperties"`
 }
 
 type property struct {
-	Type        string `json:"type"`
-	Description string `json:"description"`
-	Minimum     *int   `json:"minimum,omitempty"`
+	Type        string   `json:"type"`
+	Description string   `json:"description"`
+	Minimum     *int     `json:"minimum,omitempty"`
+	Maximum     *int     `json:"maximum,omitempty"`
+	Default     *int     `json:"default,omitempty"`
+	Enum        []string `json:"enum,omitempty"`
+	Pattern     string   `json:"pattern,omitempty"`
 }
 
 type annotations struct {
@@ -45,16 +52,24 @@ type annotations struct {
 }
 
 func Definitions() []Definition {
-	zero := 0
+	zero, one, fifty, hundred := 0, 1, 50, 100
 	return []Definition{
-		{Summary, "Read cached cluster health and resource usage.", schema{"object", map[string]property{}, false}, annotations{true, false, true}},
+		{Overview, "Read cluster nodes, workloads, pods, services, automations, runtime metadata, and Kubernetes warnings.", schema{"object", map[string]property{}, nil, false}, annotations{true, false, true}},
+		{PodLogs, "Read bounded, redacted logs for a pod. Use get_cluster_overview to find pod and container names.", schema{"object", map[string]property{
+			"namespace": {Type: "string", Enum: podLogNamespaces},
+			"pod":       {Type: "string", Pattern: dnsLabelPattern},
+			"container": {Type: "string", Pattern: dnsLabelPattern},
+			"tail":      {Type: "integer", Minimum: &one, Maximum: &hundred, Default: &fifty},
+			"previous":  {Type: "boolean", Description: "Read logs from the previous instance of the container."},
+		}, []string{"namespace", "pod"}, false}, annotations{true, false, true}},
+		{Summary, "Read cached cluster health and resource usage.", schema{"object", map[string]property{}, nil, false}, annotations{true, false, true}},
 		{Alerts, "Read watchdog alerts without client details or configuration.", schema{"object", map[string]property{
 			"since": {Type: "integer", Description: "Include alerts at or after this Unix timestamp in seconds.", Minimum: &zero},
-		}, false}, annotations{true, false, true}},
+		}, nil, false}, annotations{true, false, true}},
 		{Cudy, "Read cellular signal, band, connection status and aggregate usage.", schema{"object", map[string]property{
 			"days": {Type: "integer", Description: "Usage lookback in days (default 7, clamped to 1–90)."},
-		}, false}, annotations{true, false, true}},
-		{Sensors, "Read DHT11 temperature and humidity and LDR light readings and freshness.", schema{"object", map[string]property{}, false}, annotations{true, false, true}},
+		}, nil, false}, annotations{true, false, true}},
+		{Sensors, "Read DHT11 temperature and humidity and LDR light readings and freshness.", schema{"object", map[string]property{}, nil, false}, annotations{true, false, true}},
 	}
 }
 
@@ -66,6 +81,13 @@ type Set struct {
 
 func (s Set) Call(ctx context.Context, name string, raw json.RawMessage) (any, int, error) {
 	switch name {
+	case Overview:
+		if _, _, err := integerArgument(raw, ""); err != nil {
+			return nil, 0, err
+		}
+		return fetch[clusterOverview](ctx, s.Client, s.Labops+"/api/overview")
+	case PodLogs:
+		return s.podLogs(ctx, raw)
 	case Summary:
 		if _, _, err := integerArgument(raw, ""); err != nil {
 			return nil, 0, err

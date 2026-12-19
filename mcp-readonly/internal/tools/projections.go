@@ -141,3 +141,60 @@ type freshness struct {
 	LastSeen int64 `json:"last_seen"`
 	Stale    bool  `json:"stale"`
 }
+
+type clusterOverview struct {
+	GeneratedAt string `json:"generatedAt"`
+	ReadOnly    bool   `json:"readOnly"`
+	Nodes       []struct {
+		Name     string            `json:"name"`
+		Ready    bool              `json:"ready"`
+		Version  string            `json:"version"`
+		Arch     string            `json:"arch"`
+		OS       string            `json:"os"`
+		Capacity map[string]string `json:"capacity"`
+	} `json:"nodes"`
+	Workloads []struct {
+		Kind      string   `json:"kind"`
+		Namespace string   `json:"namespace"`
+		Name      string   `json:"name"`
+		Desired   int      `json:"desired"`
+		Ready     int      `json:"ready"`
+		Available int      `json:"available"`
+		Updated   int      `json:"updated"`
+		Images    []string `json:"images"`
+	} `json:"workloads"`
+	Pods []struct {
+		Namespace  string   `json:"namespace"`
+		Name       string   `json:"name"`
+		Phase      string   `json:"phase"`
+		Containers []string `json:"containers"`
+	} `json:"pods"`
+	Services []struct {
+		Namespace string `json:"namespace"`
+		Name      string `json:"name"`
+		Type      string `json:"type"`
+		ClusterIP string `json:"clusterIP"`
+		Ports     []int  `json:"ports"`
+	} `json:"services"`
+	Automations []struct {
+		Namespace        string `json:"namespace"`
+		Name             string `json:"name"`
+		Schedule         string `json:"schedule"`
+		Suspended        bool   `json:"suspended"`
+		Active           int    `json:"active"`
+		LastScheduleTime string `json:"lastScheduleTime,omitempty"`
+	} `json:"automations"`
+	Runtime []struct {
+		Namespace       string   `json:"namespace"`
+		Name            string   `json:"name"`
+		ResourceVersion string   `json:"resourceVersion"`
+		Fields          []string `json:"fields"`
+	} `json:"runtime"`
+	Warnings []struct {
+		Namespace string `json:"namespace"`
+		Message   string `json:"message"`
+		Reason    string `json:"reason,omitempty"`
+		Kind      string `json:"kind,omitempty"`
+		Name      string `json:"name,omitempty"`
+	} `json:"warnings"`
+}

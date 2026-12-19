@@ -111,7 +111,7 @@ func TestTransportAndDiscovery(t *testing.T) {
 			Tools []tools.Definition
 		}
 	}
-	if err := json.Unmarshal(res.Body.Bytes(), &discovery); err != nil || len(discovery.Result.Tools) != 4 {
+	if err := json.Unmarshal(res.Body.Bytes(), &discovery); err != nil || len(discovery.Result.Tools) != 6 {
 		t.Fatalf("tools/list: %s", res.Body.String())
 	}
 	validName := regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$`)
@@ -250,5 +250,87 @@ func TestTruncationFailureAndMetrics(t *testing.T) {
 		if !strings.Contains(rec.Body.String(), value) {
 			t.Errorf("missing metric %s", value)
 		}
+	}
+}
+
+func TestClusterOverview(t *testing.T) {
+	server := newService(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.RequestURI() != "/api/overview" || r.Header.Get("Authorization") != "" {
+			t.Errorf("unexpected overview request: %s %s", r.Method, r.URL)
+		}
+		fmt.Fprint(w, `{"nodes":[{"name":"worker","ready":true}],"workloads":[{"name":"labops","ready":1}],"pods":[{"name":"labops-pod","containers":["labops"]}],"services":[{"name":"labops","ports":[8080]}],"warnings":[{"reason":"Failed","message":"password=hidden-value"}],"runtime":[{"fields":["MODE"],"config":"unexpected-config"}]}`)
+	}, io.Discard)
+	text, failed, size := result(t, call(server.Handler(), tools.Overview, "{}"))
+	for _, fragment := range []string{`"name":"worker"`, `"name":"labops"`, `"name":"labops-pod"`, `"ports":[8080]`, `"reason":"Failed"`, "REDACTED", "MODE"} {
+		if !strings.Contains(text, fragment) {
+			t.Errorf("overview missing %q", fragment)
+		}
+	}
+	if failed || size > sanitize.MaxOutput || !json.Valid([]byte(text)) || strings.Contains(text, "hidden-value") || strings.Contains(text, "unexpected-config") {
+		t.Fatal("invalid overview result")
+	}
+}
+
+func TestPodLogsArguments(t *testing.T) {
+	server := newService(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("invalid arguments reached LabOps")
+	}, io.Discard)
+	for _, args := range []string{
+		"", `null`, `[]`, `{}`, `{"namespace":"backops"}`, `{"pod":"worker"}`,
+		`{"namespace":"default","pod":"worker"}`, `{"namespace":"backops","pod":"worker.more"}`,
+		`{"namespace":"backops","pod":"Worker"}`, `{"namespace":"backops","pod":"../worker"}`,
+		`{"namespace":"backops","pod":"worker","container":""}`, `{"namespace":"backops","pod":"worker","container":null}`,
+		`{"namespace":"backops","pod":"worker","tail":0}`, `{"namespace":"backops","pod":"worker","tail":101}`,
+		`{"namespace":"backops","pod":"worker","tail":1.0}`, `{"namespace":"backops","pod":"worker","tail":1,"tail":2}`,
+		`{"namespace":"backops","pod":"worker","previous":"true"}`, `{"namespace":"backops","pod":"worker","previous":null}`,
+		`{"namespace":"backops","pod":"worker","Tail":1}`, `{"namespace":"backops","pod":"worker","follow":true}`,
+	} {
+		rec := call(server.Handler(), tools.PodLogs, args)
+		if !strings.Contains(rec.Body.String(), `"code":-32602`) {
+			t.Errorf("arguments %s unexpectedly accepted", args)
+		}
+	}
+}
+
+func TestPodLogsBoundsAndRedaction(t *testing.T) {
+	var logs bytes.Buffer
+	server := newService(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/api/internal/pods/logs" || r.Header.Get("Authorization") != "" {
+			t.Errorf("unexpected log request: %s %s", r.Method, r.URL)
+		}
+		var body string
+		switch r.URL.RawQuery {
+		case "namespace=backops&pod=worker&tail=50":
+			body = "log line\nsk-rawkey Bearer rawtoken password=\"two words\"\n-----BEGIN PRIVATE KEY-----\nrawprivate\n-----END PRIVATE KEY-----\n" + testToken + "\n"
+		case "container=app&namespace=llm-router&pod=worker&previous=true&tail=1":
+			body = "first line\rsecond line"
+		case "namespace=monitoring&pod=worker&tail=100":
+			body = "password=rawpassword " + strings.Repeat("界", sanitize.MaxOutput)
+		default:
+			t.Errorf("unexpected LabOps query: %s", r.URL.RawQuery)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"logs": body, "debug": "upstream debug value"})
+	}, &logs)
+
+	h := server.Handler()
+	text, failed, _ := result(t, call(h, tools.PodLogs, `{"namespace":"backops","pod":"worker"}`))
+	if failed || !json.Valid([]byte(text)) || !strings.Contains(text, "log line") || !strings.Contains(text, "[REDACTED]") {
+		t.Fatal("invalid redacted log result")
+	}
+	for _, secret := range []string{"sk-rawkey", "rawtoken", "two words", "rawprivate", testToken, "upstream debug value"} {
+		if strings.Contains(text, secret) || strings.Contains(logs.String(), secret) {
+			t.Error("raw log content leaked")
+		}
+	}
+	text, failed, _ = result(t, call(h, tools.PodLogs, `{"namespace":"llm-router","pod":"worker","container":"app","previous":true,"tail":1}`))
+	if failed || !strings.Contains(text, "first line") || !strings.Contains(text, `"truncated":true`) || strings.Contains(text, "second line") {
+		t.Fatal("invalid line-limited result")
+	}
+	text, failed, size := result(t, call(h, tools.PodLogs, `{"namespace":"monitoring","pod":"worker","tail":100}`))
+	if failed || size > sanitize.MaxOutput || !strings.Contains(text, "[output truncated]") || strings.Contains(text, "rawpassword") {
+		t.Fatal("invalid byte-limited result")
+	}
+	if !strings.Contains(logs.String(), `"tool":"get_pod_logs"`) || strings.Contains(logs.String(), "first line") {
+		t.Fatal("structured logging exposed log body or omitted tool name")
 	}
 }

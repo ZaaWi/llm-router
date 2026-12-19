@@ -15,9 +15,14 @@ var secrets = []*regexp.Regexp{
 	regexp.MustCompile(`(?is)-----BEGIN [^-\r\n]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [^-\r\n]*PRIVATE KEY(?: BLOCK)?-----|$)`),
 	regexp.MustCompile(`(?i)\bsk-[a-z0-9_-]+`),
 	regexp.MustCompile(`(?i)\bbearer[ \t]+[a-z0-9._~+/=-]+`),
-	regexp.MustCompile(`(?i)\b(?:[a-z0-9]+[_-])*(?:password|passwd|pwd|secret|private[_ -]?key|api[_ -]?key|access[_ -]?token|token)["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}]+)`),
+	// Match complete and unterminated quoted values, including nested JSON.
+	regexp.MustCompile(`(?i)\b(?:[a-z0-9]+[_-])*(?:password|passwd|pwd|secret|private[_ -]?key|api[_ -]?key|access[_ -]?token|token)(?:\\?["'])?\s*[:=]\s*(?:\\"(?:[^"\r\n])*|"(?s:\\.|[^"\\])*(?:"|$)|'(?s:\\.|[^'\\])*(?:'|$)|[^\s,;}]+)`),
 	regexp.MustCompile(`://[^\s/@:]+:[^\s/@]+@`),
 }
+
+var orphanPEM = regexp.MustCompile(`(?is)^.*?-----END [^-\r\n]*PRIVATE KEY(?: BLOCK)?-----`)
+
+var pemFragment = regexp.MustCompile(`(?im)^[ \t]*(?:[a-z0-9+/]{40,}={0,2}|-----END [^-\r\n]*PRIVATE KEY(?: BLOCK)?-----)[ \t]*\r?$`)
 
 var mac = regexp.MustCompile(`(?i)\b(?:[a-f0-9]{2}[:-]){5}[a-f0-9]{2}\b|\b(?:[a-f0-9]{4}\.){2}[a-f0-9]{4}\b`)
 var address = regexp.MustCompile(`(?i)(?:[0-9]{1,3}\.){3}[0-9]{1,3}|[0-9a-f:]*:[0-9a-f:.]*:[0-9a-f:.]*`)
@@ -71,6 +76,13 @@ func (r Redactor) walk(v any) (any, int) {
 			}
 			safeValue, n := r.walk(item)
 			count += n
+			if logs, ok := safeValue.(string); key == "logs" && ok {
+				replace := func(string) string {
+					count++
+					return "[REDACTED]"
+				}
+				safeValue = pemFragment.ReplaceAllStringFunc(orphanPEM.ReplaceAllStringFunc(logs, replace), replace)
+			}
 			clean[key] = safeValue
 		}
 		return clean, count
