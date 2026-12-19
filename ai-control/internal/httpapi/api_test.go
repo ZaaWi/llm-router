@@ -44,19 +44,32 @@ func TestOpenCodePinRejectsUnservedModel(t *testing.T) {
 			w.Write([]byte(`{"data":[]}`))
 		case "/provider":
 			w.Write([]byte(`{"connected":["opencode"],"all":[{"id":"opencode","models":{"big-pickle":{"id":"big-pickle","status":"active"}}}]}`))
+		case "/zen":
+			w.Write([]byte(`{"data":[{"id":"qwen4-max-free","status":"deprecated"}]}`))
+		case "/zen-unavailable":
+			w.WriteHeader(http.StatusServiceUnavailable)
 		default:
 			w.WriteHeader(404)
 		}
 	}))
 	defer oc.Close()
-	token := strings.Repeat("x", 32)
 	s := &scheduler.Scheduler{Router: scheduler.Router{Agent: opencode.Client{Base: oc.URL}}}
-	h := New(token, s)
-	w := httptest.NewRecorder()
-	r := httptest.NewRequest("PUT", "/v1/providers/opencode/pins", strings.NewReader(`{"model":"qwen4-max-free","pinned":true}`))
-	r.Header.Set("Authorization", "Bearer "+token)
-	h.ServeHTTP(w, r)
-	if w.Code != 400 {
-		t.Fatalf("expected 400 rejecting unserved qwen4-max-free, got %d: %s", w.Code, w.Body.String())
+	for _, tc := range []struct {
+		catalog string
+		status  int
+	}{
+		{"/zen", http.StatusBadRequest},
+		{"/zen-unavailable", http.StatusBadGateway},
+	} {
+		t.Run(tc.catalog, func(t *testing.T) {
+			h := http.NewServeMux()
+			plane(h, s, oc.URL+tc.catalog)
+			w := httptest.NewRecorder()
+			r := httptest.NewRequest("PUT", "/v1/providers/opencode/pins", strings.NewReader(`{"model":"qwen4-max-free","pinned":true}`))
+			h.ServeHTTP(w, r)
+			if w.Code != tc.status {
+				t.Fatalf("expected %d, got %d: %s", tc.status, w.Code, w.Body.String())
+			}
+		})
 	}
 }

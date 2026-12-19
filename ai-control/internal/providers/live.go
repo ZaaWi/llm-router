@@ -20,11 +20,12 @@ const nim = "https://integrate.api.nvidia.com/v1/models"
 var Env = map[string]string{"openrouter": "OPENROUTER_API_KEY", "nvidia": "NVIDIA_NIM_API_KEY"}
 
 type Client struct {
-	Profile string
-	Store   db.Store
-	Agent   opencode.Client
-	Local   string
-	Keys    map[string][]byte
+	Profile       string
+	Store         db.Store
+	Agent         opencode.Client
+	Local         string
+	Keys          map[string][]byte
+	ZenCatalogURL string
 }
 type Status struct {
 	ID          string     `json:"id"`
@@ -255,7 +256,7 @@ func (c Client) Stats(ctx context.Context) (*Stats, error) {
 	return s, nil
 }
 
-var zenCatalogURL = "https://opencode.ai/zen/v1/models"
+const zenCatalogURL = "https://opencode.ai/zen/v1/models"
 
 func (c Client) zenFree(ctx context.Context) ([]Item, error) {
 	catalog, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -273,7 +274,11 @@ func (c Client) zenFree(ctx context.Context) ([]Item, error) {
 			}
 		}
 	}
-	if err := (transport.Auth{}).Do(catalog, "GET", zenCatalogURL, nil, &r); err != nil {
+	url := c.ZenCatalogURL
+	if url == "" {
+		url = zenCatalogURL
+	}
+	if err := (transport.Auth{}).Do(catalog, "GET", url, nil, &r); err != nil {
 		return nil, err
 	}
 	list := []Item{}
@@ -329,7 +334,7 @@ func (c Client) OpenCodeAllowed(ctx context.Context, model string) (bool, error)
 	if err != nil {
 		return false, err
 	}
-	return false, nil
+	return false, zenErr
 }
 
 // Browse also includes active free Zen models hidden by the running OpenCode whitelist.

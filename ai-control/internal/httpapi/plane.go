@@ -25,7 +25,7 @@ func upstream(w http.ResponseWriter, err error) {
 	}
 	failure(w, 502, err.Error())
 }
-func plane(mux *http.ServeMux, s *scheduler.Scheduler) {
+func plane(mux *http.ServeMux, s *scheduler.Scheduler, zenCatalogURL string) {
 	var changes sync.Mutex
 	provider := func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -37,7 +37,7 @@ func plane(mux *http.ServeMux, s *scheduler.Scheduler) {
 			w.WriteHeader(404)
 			return
 		}
-		client := providers.Client{Store: s.Store, Local: s.Router.Local.Base, Agent: s.Router.Agent}
+		client := providers.Client{Store: s.Store, Local: s.Router.Local.Base, Agent: s.Router.Agent, ZenCatalogURL: zenCatalogURL}
 		save := r.Method == "PUT"
 		if save {
 			changes.Lock()

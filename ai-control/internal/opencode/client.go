@@ -105,7 +105,7 @@ func (c Client) Run(ctx context.Context, provider, model, prompt string) (string
 			}
 		}
 	}
-	if err == nil && reply.Info.Error == nil && !blocked(last) && replyStepFinish {
+	if err == nil && reply.Info.Error == nil && !blocked(last) && replyStepFinish && (last == nil || last.Status != "error") {
 		last = &db.OpenCodeEvent{Type: "step-finish"}
 	}
 	if c.Usage != nil {
@@ -175,43 +175,32 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
+func errorString(raw json.RawMessage) string {
+	var value string
+	_ = json.Unmarshal(raw, &value)
+	return value
+}
+
 func (c Client) parseHTTPErrorBody(raw []byte) string {
-	if len(raw) == 0 {
-		return ""
-	}
-	var payload struct {
-		Name       string `json:"name"`
-		Tag        string `json:"_tag"`
-		Code       string `json:"code"`
-		Message    string `json:"message"`
-		ProviderID string `json:"providerID"`
-		ModelID    string `json:"modelID"`
-		Data       struct {
-			Message    string `json:"message"`
-			ProviderID string `json:"providerID"`
-			ModelID    string `json:"modelID"`
-		} `json:"data"`
-		Error struct {
-			Name    string `json:"name"`
-			Code    string `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}
+	var payload map[string]json.RawMessage
 	if json.Unmarshal(raw, &payload) != nil {
 		return ""
 	}
+	var data, nestedError map[string]json.RawMessage
+	_ = json.Unmarshal(payload["data"], &data)
+	_ = json.Unmarshal(payload["error"], &nestedError)
 	var code string
-	for _, candidate := range []string{payload.Name, payload.Tag, payload.Code, payload.Error.Name, payload.Error.Code} {
-		if valid := c.name(candidate); valid != "" {
+	for _, candidate := range []json.RawMessage{payload["name"], payload["_tag"], payload["code"], nestedError["name"], nestedError["code"]} {
+		if valid := c.name(errorString(candidate)); valid != "" {
 			code = valid
 			break
 		}
 	}
-	msg := firstNonEmpty(payload.Data.Message, payload.Message, payload.Error.Message)
+	msg := firstNonEmpty(errorString(data["message"]), errorString(payload["message"]), errorString(nestedError["message"]), errorString(payload["error"]))
 	if msg == "" {
-		pid := firstNonEmpty(payload.Data.ProviderID, payload.ProviderID)
-		mid := firstNonEmpty(payload.Data.ModelID, payload.ModelID)
-		if mid != "" && db.ValidID(mid) {
+		pid := firstNonEmpty(errorString(data["providerID"]), errorString(payload["providerID"]))
+		mid := firstNonEmpty(errorString(data["modelID"]), errorString(payload["modelID"]))
+		if code == "ProviderModelNotFoundError" && db.ValidID(mid) {
 			if pid != "" && db.ValidID(pid) {
 				msg = "Model not found: " + pid + "/" + mid
 			} else {
@@ -243,7 +232,11 @@ func (c Client) parseHTTPErrorBody(raw []byte) string {
 func (c Client) safeHTTPError(err error) error {
 	var respErr transport.HTTPResponseError
 	if errors.As(err, &respErr) {
-		if detail := c.parseHTTPErrorBody(respErr.Body); detail != "" {
+		detail := c.parseHTTPErrorBody(respErr.Body)
+		if detail == "" {
+			detail = c.safeErrorDetail(respErr.Detail)
+		}
+		if detail != "" {
 			return fmt.Errorf("%w %s", respErr.Status, detail)
 		}
 		return respErr.Status

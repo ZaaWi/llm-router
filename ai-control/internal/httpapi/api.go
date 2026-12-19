@@ -48,7 +48,7 @@ func withID(f func(http.ResponseWriter, *http.Request, int64)) http.HandlerFunc 
 
 func New(token string, s *scheduler.Scheduler) http.Handler {
 	mux := http.NewServeMux()
-	plane(mux, s)
+	plane(mux, s, "")
 	mux.HandleFunc("GET /v1/opencode/health", func(w http.ResponseWriter, r *http.Request) {
 		reply(w, 200, true, s.Router.Agent.Health(r.Context()))
 	})

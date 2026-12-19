@@ -159,6 +159,28 @@ func TestStructuredHTTPErrors(t *testing.T) {
 			wantCode: 500,
 		},
 		{
+			name:     "mixed field types preserve nested message",
+			code:     400,
+			body:     `{"code":400,"data":[],"error":{"name":"BadRequest","code":400,"message":"Invalid model configuration"}}`,
+			want:     "BadRequest: Invalid model configuration",
+			wantCode: 400,
+		},
+		{
+			name:     "malformed nested error preserves top-level message",
+			code:     400,
+			body:     `{"data":42,"error":false,"message":"Invalid request"}`,
+			want:     "Invalid request",
+			wantCode: 400,
+		},
+		{
+			name:     "unrelated model error without message",
+			code:     400,
+			body:     `{"name":"InvalidModelSettings","data":{"modelID":"qwen4-max-free"}}`,
+			want:     "InvalidModelSettings",
+			forbid:   "Model not found:",
+			wantCode: 400,
+		},
+		{
 			name:     "redacts secrets and auth password",
 			code:     400,
 			body:     `{"code":"BadRequest","message":"failed with super-secret-pass and api_key=sk-1234567890abcdef"}`,
@@ -214,6 +236,18 @@ func TestStructuredHTTPErrors(t *testing.T) {
 	}
 }
 
+func TestHTTPErrorDetailFallback(t *testing.T) {
+	c := Client{Auth: transport.Auth{Password: "super-secret-pass"}}
+	err := c.safeHTTPError(transport.HTTPResponseError{
+		Status: 502,
+		Body:   []byte(`{}`),
+		Detail: "Request failed: super-secret-pass\ninternal stack",
+	})
+	if got := err.Error(); got != "Upstream HTTP 502 (Bad Gateway). Request failed: [redacted]" {
+		t.Fatalf("unexpected error: %q", got)
+	}
+}
+
 func TestDeniedExternalDirectoryPattern(t *testing.T) {
 	c := Client{}
 	cases := []struct {
@@ -234,7 +268,7 @@ func TestDeniedExternalDirectoryPattern(t *testing.T) {
 					}
 				}{
 					Status: "error",
-					Error:  deniedRule + ` Here are some of the relevant rules [{"permission":"external_directory","pattern":"/proc/1/environ","action":"deny"}]`,
+					Error:  deniedRule + ` Here are some of the relevant rules [{"permission":"external_directory","pattern":"/proc/1/environ","action":"deny"},{"permission":"*","pattern":"*","action":"deny"}]`,
 				},
 			},
 			wantPerm:   "external_directory",
@@ -295,9 +329,43 @@ func TestDeniedExternalDirectoryPattern(t *testing.T) {
 			}
 		})
 	}
+	if got := deniedPattern("/*"); got != "outside workspace" {
+		t.Errorf("deniedPattern for root wildcard = %q", got)
+	}
+	if got := target("/dev/null", ""); got != "/dev/…" {
+		t.Errorf("target for /dev/null = %q", got)
+	}
 }
 
 func TestStepFinishAndIncrementalTokens(t *testing.T) {
+	t.Run("zero step tokens fall back to reply totals and preserve tool error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/session":
+				fmt.Fprint(w, `{"id":"ses_ok"}`)
+			case "/event":
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, "data: {}\n\n")
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+			case "/session/ses_ok/message":
+				fmt.Fprint(w, `{"info":{"tokens":{"input":30,"output":7}},"parts":[{"type":"tool","tool":"read","state":{"status":"error"}},{"type":"step-finish","tokens":{"input":0,"output":0}},{"type":"text","text":"done"}]}`)
+			default:
+				w.WriteHeader(404)
+			}
+		}))
+		defer srv.Close()
+		var inTotal, outTotal int64
+		c := Client{Base: srv.URL, Usage: func(in, out int64) { inTotal, outTotal = in, out }}
+		_, _, last, err := c.Run(t.Context(), "opencode", "big-pickle", "hi")
+		if err != nil || last == nil || last.Status != "error" || last.Tool != "read" {
+			t.Fatalf("expected read error event, got last=%+v err=%v", last, err)
+		}
+		if inTotal != 30 || outTotal != 7 {
+			t.Fatalf("expected reply tokens 30/7, got %d/%d", inTotal, outTotal)
+		}
+	})
+
 	t.Run("reply step-finish beats stopStream race without double counting", func(t *testing.T) {
 		var inTotal, outTotal int64
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

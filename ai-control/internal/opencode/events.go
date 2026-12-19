@@ -38,6 +38,7 @@ type event struct {
 }
 
 var eventName = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$`)
+var targetDirs = [...]string{"/workspace", "/etc", "/root", "/home", "/tmp", "/var", "/proc", "/run", "/usr", "/sys", "/dev", "/opt"}
 
 func (c Client) name(s string) string {
 	if eventName.MatchString(s) && c.Auth.Redact(s) == s {
@@ -61,7 +62,7 @@ func target(file, command string) string {
 		return ""
 	}
 	p := path.Clean(file)
-	for _, dir := range []string{"/workspace", "/etc", "/root", "/home", "/tmp", "/var", "/proc", "/run", "/usr"} {
+	for _, dir := range targetDirs {
 		if p == dir || strings.HasPrefix(p, dir+"/") {
 			return dir + "/…"
 		}
@@ -79,13 +80,8 @@ func deniedPattern(pattern string) string {
 	if p == "" || p == "*" {
 		return ""
 	}
-	p = strings.TrimSuffix(p, "/*")
-	p = strings.TrimSuffix(p, "*")
-	if p == "" {
-		return ""
-	}
-	p = path.Clean(p)
-	for _, dir := range []string{"/workspace", "/etc", "/root", "/home", "/tmp", "/var", "/proc", "/run", "/usr", "/sys", "/dev", "/opt"} {
+	p = path.Clean(strings.TrimSuffix(p, "*"))
+	for _, dir := range targetDirs {
 		if p == dir || strings.HasPrefix(p, dir+"/") {
 			return dir + "/*"
 		}
@@ -121,10 +117,12 @@ func (c Client) toolEvent(p part) *db.OpenCodeEvent {
 			d.Status = "denied"
 			if _, data, hasRules := strings.Cut(rules, "["); hasRules {
 				var parsed []struct{ Permission, Pattern, Action string }
-				if json.NewDecoder(strings.NewReader("[" + data)).Decode(&parsed) == nil {
+				if json.NewDecoder(strings.NewReader("["+data)).Decode(&parsed) == nil {
 					for _, rule := range parsed {
 						if rule.Action == "deny" {
-							d.Permission = c.name(rule.Permission)
+							if permission := c.name(rule.Permission); permission != "" {
+								d.Permission = permission
+							}
 							if rule.Permission == "external_directory" {
 								if pat := deniedPattern(rule.Pattern); pat != "" {
 									d.Target = pat
@@ -134,7 +132,7 @@ func (c Client) toolEvent(p part) *db.OpenCodeEvent {
 					}
 				}
 			}
-			if d.Permission == "external_directory" && input.Command != "" && !strings.HasSuffix(d.Target, "/*") {
+			if d.Permission == "external_directory" && input.Command != "" && d.Target != "outside workspace" && !strings.HasSuffix(d.Target, "/*") {
 				for _, tok := range strings.Fields(input.Command) {
 					clean := strings.Trim(tok, `"'()[]{}<>;,|&`)
 					if strings.HasPrefix(clean, "/") || clean == ".." || strings.HasPrefix(clean, "../") {
@@ -179,7 +177,7 @@ type watchResult struct {
 }
 
 func (r *watchResult) addStepTokens(id string, t *tokenUsage) {
-	if t == nil {
+	if t == nil || t.Input <= 0 && t.Output <= 0 {
 		return
 	}
 	r.sawStepTokens = true

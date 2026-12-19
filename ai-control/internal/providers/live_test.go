@@ -35,9 +35,6 @@ func TestOpenCodeProviderValidation(t *testing.T) {
 		]}`))
 	}))
 	defer zen.Close()
-	origZen := zenCatalogURL
-	zenCatalogURL = zen.URL
-	defer func() { zenCatalogURL = origZen }()
 
 	oc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -55,7 +52,7 @@ func TestOpenCodeProviderValidation(t *testing.T) {
 	}))
 	defer oc.Close()
 
-	c := Client{Agent: opencode.Client{Base: oc.URL}}
+	c := Client{Agent: opencode.Client{Base: oc.URL}, ZenCatalogURL: zen.URL}
 	served, err := c.Models(t.Context(), "opencode", "free")
 	if err != nil || len(served) != 2 {
 		t.Fatalf("expected 2 active served models, got %+v err=%v", served, err)
