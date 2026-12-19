@@ -1,0 +1,59 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mcp-readonly
+  namespace: llm-router
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: mcp-readonly}
+  template:
+    metadata:
+      labels:
+        app: mcp-readonly
+        app.kubernetes.io/part-of: llm-router
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 20
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: mcp-readonly
+          image: ghcr.io/zaawi/llm-router-mcp-readonly:bootstrap
+          imagePullPolicy: Always
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+          resources:
+            requests: {cpu: 25m, memory: 32Mi}
+            limits: {cpu: 250m, memory: 96Mi}
+          env:
+            - name: MCP_READONLY_TOKEN
+              valueFrom:
+                secretKeyRef: {name: mcp-readonly, key: MCP_READONLY_TOKEN}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mcp-readonly
+  namespace: llm-router
+spec:
+  selector: {app: mcp-readonly}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

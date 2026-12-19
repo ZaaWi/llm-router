@@ -442,3 +442,29 @@ func TestStepFinishAndIncrementalTokens(t *testing.T) {
 		}
 	})
 }
+
+func TestGenerateRemoteMCP(t *testing.T) {
+	t.Setenv("OPENCODE_MCP_READONLY_URL", "")
+	if _, exists := Generate(nil, nil)["mcp"]; exists {
+		t.Fatal("MCP should be omitted with no configured URL")
+	}
+
+	const endpoint = "http://mcp-readonly.llm-router.svc.cluster.local:8080/mcp"
+	t.Setenv("OPENCODE_MCP_READONLY_URL", endpoint)
+	t.Setenv("MCP_READONLY_TOKEN", "local-test-sentinel")
+	generated := Generate(nil, nil)
+	b, err := json.Marshal(generated["mcp"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	const expected = `{"homelab":{"enabled":true,"headers":{"Authorization":"Bearer {env:MCP_READONLY_TOKEN}"},"oauth":false,"timeout":10000,"type":"remote","url":"` + endpoint + `"}}`
+	if string(b) != expected {
+		t.Fatalf("unexpected MCP config: %s", b)
+	}
+	permissions := generated["permission"].(map[string]any)
+	for _, name := range []string{"bash", "external_directory"} {
+		if permissions[name] != "deny" {
+			t.Errorf("%s should be denied with MCP enabled", name)
+		}
+	}
+}

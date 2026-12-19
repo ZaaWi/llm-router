@@ -42,6 +42,12 @@ jobs:
           go test ./...
           go test -race ./...
 
+      - name: Test mcp-readonly
+        working-directory: mcp-readonly
+        run: |
+          go vet ./...
+          go test -race ./...
+
   publish:
     needs: validate
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -66,14 +72,21 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ghcr.io/zaawi/llm-router-ai-control:${{ github.sha }}
-      - name: Pin deployment to the published revision
+      - uses: docker/build-push-action@v6
+        with:
+          context: mcp-readonly
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ghcr.io/zaawi/llm-router-mcp-readonly:${{ github.sha }}
+      - name: Pin deployments to the published revision
         run: |
           git fetch origin main
           test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA" || exit 0
           sed -i "s|image: ghcr.io/zaawi/llm-router-ai-control:.*|image: ghcr.io/zaawi/llm-router-ai-control:$GITHUB_SHA|" k8s/ai-control.yaml
+          sed -i "s|image: ghcr.io/zaawi/llm-router-mcp-readonly:.*|image: ghcr.io/zaawi/llm-router-mcp-readonly:$GITHUB_SHA|" k8s/mcp-readonly.yaml
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add k8s/ai-control.yaml
+          git add k8s/ai-control.yaml k8s/mcp-readonly.yaml
           git diff --cached --quiet && exit 0
-          git commit -m "Deploy ai-control $GITHUB_SHA [skip ci]"
+          git commit -m "Deploy ai-control and mcp-readonly $GITHUB_SHA [skip ci]"
           git push origin HEAD:main

@@ -101,6 +101,39 @@ spec:
             matchLabels: {app: litellm}
       ports:
         - {port: 4000, protocol: TCP}
+    - to:
+        - podSelector:
+            matchLabels: {app: mcp-readonly}
+      ports:
+        - {port: 8080, protocol: TCP}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mcp-readonly
+  namespace: llm-router
+spec:
+  podSelector:
+    matchLabels: {app: mcp-readonly}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app: opencode}
+      ports:
+        - {port: 8080, protocol: TCP}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: backops}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: labops}
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: pi-mix}
+          podSelector:
+            matchLabels: {app: api-server}
+      ports:
+        - {port: 8080, protocol: TCP}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -207,5 +240,8 @@ spec:
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: llm-router}
           podSelector:
-            matchLabels: {app: ai-control}
+            matchExpressions:
+              - key: app
+                operator: In
+                values: [ai-control, mcp-readonly]
       ports: [{protocol: TCP, port: 8080}]

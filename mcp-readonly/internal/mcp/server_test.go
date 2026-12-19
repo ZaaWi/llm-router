@@ -1,0 +1,254 @@
+package mcp
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/zaawi/llm-router/mcp-readonly/internal/sanitize"
+	"github.com/zaawi/llm-router/mcp-readonly/internal/tools"
+	"github.com/zaawi/llm-router/mcp-readonly/internal/upstream"
+)
+
+var testToken = strings.Repeat("x", 32)
+
+func newService(t *testing.T, handler http.HandlerFunc, logs io.Writer) *Server {
+	t.Helper()
+	source := httptest.NewServer(handler)
+	t.Cleanup(source.Close)
+	server, err := New(testToken, tools.Set{Labops: source.URL, PiMix: source.URL, Client: upstream.New(time.Second)},
+		slog.New(slog.NewJSONHandler(logs, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return server
+}
+
+func requestRPC(h http.Handler, method, body, auth, media, origin string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, "/mcp", strings.NewReader(body))
+	req.Header.Set("Authorization", auth)
+	req.Header.Set("Content-Type", media)
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func post(h http.Handler, body string) *httptest.ResponseRecorder {
+	return requestRPC(h, "POST", body, "Bearer "+testToken, "application/json", "")
+}
+
+func call(h http.Handler, name, args string) *httptest.ResponseRecorder {
+	if args != "" {
+		args = `,"arguments":` + args
+	}
+	return post(h, fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":%q%s}}`, name, args))
+}
+
+func result(t *testing.T, res *httptest.ResponseRecorder) (string, bool, int) {
+	t.Helper()
+	var payload struct {
+		Result json.RawMessage
+		Error  *rpcError
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &payload); err != nil || payload.Error != nil || res.Code != 200 {
+		t.Fatalf("unexpected response: %d %s", res.Code, res.Body.String())
+	}
+	var tool toolResult
+	if err := json.Unmarshal(payload.Result, &tool); err != nil || len(tool.Content) != 1 || tool.Content[0].Type != "text" {
+		t.Fatalf("invalid tool result: %s", payload.Result)
+	}
+	return tool.Content[0].Text, tool.IsError, len(payload.Result)
+}
+
+func TestTransportAndDiscovery(t *testing.T) {
+	server := newService(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("discovery or rejected request reached upstream")
+	}, io.Discard)
+	h := server.Handler()
+	const list = `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+	cases := []struct {
+		method, auth, media, origin, body string
+		status                            int
+	}{
+		{"POST", "", "application/json", "", list, 401},
+		{"POST", "Bearer " + strings.Repeat("y", 32), "application/json", "", list, 401},
+		{"POST", "Basic " + testToken, "application/json", "", list, 401},
+		{"GET", "Bearer " + testToken, "", "", "", 405},
+		{"POST", "Bearer " + testToken, "text/plain", "", list, 415},
+		{"POST", "Bearer " + testToken, "application/json", "https://example.org", list, 403},
+		{"POST", "Bearer " + testToken, "application/json", "", strings.Repeat(" ", maxRequest+1), 413},
+		{"POST", "Bearer " + testToken, "application/json", "", "{", 400},
+	}
+	for _, tt := range cases {
+		res := requestRPC(h, tt.method, tt.body, tt.auth, tt.media, tt.origin)
+		if res.Code != tt.status || !strings.Contains(res.Body.String(), `"jsonrpc":"2.0"`) {
+			t.Errorf("%s: wanted %d, got %d %s", tt.method, tt.status, res.Code, res.Body.String())
+		}
+	}
+	res := post(h, `{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}`)
+	if res.Code != 200 || !strings.Contains(res.Body.String(), `"protocolVersion":"2025-06-18"`) {
+		t.Fatalf("initialize: %d %s", res.Code, res.Body.String())
+	}
+	res = post(h, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	if res.Code != 202 || res.Body.Len() != 0 {
+		t.Fatalf("notification: %d %s", res.Code, res.Body.String())
+	}
+	res = post(h, list)
+	var discovery struct {
+		Result struct {
+			Tools []tools.Definition
+		}
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &discovery); err != nil || len(discovery.Result.Tools) != 4 {
+		t.Fatalf("tools/list: %s", res.Body.String())
+	}
+	validName := regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$`)
+	for _, tool := range discovery.Result.Tools {
+		if !validName.MatchString(tool.Name) || !tool.Annotations.ReadOnly || tool.Annotations.Destructive ||
+			!tool.Annotations.Idempotent || tool.InputSchema.Type != "object" || tool.InputSchema.AdditionalProperties {
+			t.Errorf("invalid definition: %+v", tool)
+		}
+	}
+
+	for _, tt := range []struct {
+		path string
+		want int
+	}{{"/healthz", 200}, {"/readyz", 200}} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", tt.path, nil))
+		if rec.Code != tt.want {
+			t.Errorf("%s: got %d", tt.path, rec.Code)
+		}
+	}
+	server.Drain()
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/readyz", nil))
+	if rec.Code != 503 {
+		t.Errorf("readiness during shutdown returned %d", rec.Code)
+	}
+}
+
+func TestToolProjections(t *testing.T) {
+	var logs bytes.Buffer
+	server := newService(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.Header.Get("Authorization") != "" {
+			t.Errorf("unexpected upstream request headers or method: %s", r.Method)
+		}
+		switch r.URL.RequestURI() {
+		case "/api/status/summary":
+			fmt.Fprint(w, `{"sampled_at":123,"nodes":[{"name":"worker","cpu_pct":22,"errors":["password=hidden-value"]}],"cudy":{"clients":[{"hostname":"hidden-client"}]}}`)
+		case "/api/alerts?since=42":
+			fmt.Fprintf(w, `{"sampled_at":123,"alerts":[{"rule_id":"cudy","timestamp":42,"message":"host 192.168.1.10 aa:bb:cc:dd:ee:ff Bearer fake-secret %s","policy":{"x":"private-policy"}}],"clients":[{"hostname":"hidden-client"}],"policy":{"flag":"private-policy"},"config":{"raw":"private-config"}}`, testToken)
+		case "/api/state":
+			fmt.Fprint(w, `{"dht11":{"temp_c":23.3,"ts":100,"ir":{"ts":456}},"ldr":{"analog":17},"scale":{"weight_kg":987,"ts":999},"ir":{"bits":654,"ts":456},"cudy":{"cellular":{"band":7,"rsrp":-90,"connected":true,"public_ip":"203.0.113.3","hostname":"hidden-client"},"lan":{"mac":"aa:bb:cc:dd:ee:ff","hostname":"hidden-client"}}}`)
+		case "/api/status":
+			fmt.Fprint(w, `{"mqtt_connected":true,"sensors":{"dht11":{"last_seen":100,"stale":false},"ldr":{"last_seen":101},"scale":{"last_seen":999},"ir":{"last_seen":456}}}`)
+		case "/api/cudy/usage?days=90", "/api/cudy/usage?days=1", "/api/cudy/usage?days=7":
+			fmt.Fprint(w, `{"usage":{"monthly_bytes":1234,"hostname":"hidden-client"},"config":{"raw":"private-config"},"burn":{"available":true,"daily":[{"start_ts":12,"billable_bytes":13,"ip":"203.0.113.3"}]}}`)
+		default:
+			t.Errorf("unexpected upstream URL %s", r.URL.RequestURI())
+			w.WriteHeader(404)
+		}
+	}, &logs)
+	h := server.Handler()
+	for _, tt := range []struct {
+		name, args     string
+		want, excluded []string
+	}{
+		{tools.Summary, "", []string{`"cpu_pct":22`, "REDACTED"}, []string{"clients", "hidden-client", "hidden-value"}},
+		{tools.Alerts, `{"since":42}`, []string{`"timestamp":42`, `"rule_id":"cudy"`, "REDACTED"},
+			[]string{"clients", "policy", "config", "hidden-client", "192.168.1.10", "aa:bb:cc:dd:ee:ff", "fake-secret", testToken}},
+		{tools.Sensors, `{}`, []string{`"temp_c":23.3`, `"analog":17`, `"last_seen":100`},
+			[]string{`"scale"`, `"ir"`, "999", "456", "987", "654", "mqtt_connected", "cudy"}},
+		{tools.Cudy, `{"days":99}`, []string{`"days":90`, `"band":7`, `"rsrp":-90`, `"monthly_bytes":1234`, `"billable_bytes":13`},
+			[]string{"public_ip", "203.0.113.3", "hostname", "hidden-client", "private-config", "dht11"}},
+		{tools.Cudy, `{"days":0}`, []string{`"days":1`}, nil},
+		{tools.Cudy, `{}`, []string{`"days":7`}, nil},
+	} {
+		text, failed, _ := result(t, call(h, tt.name, tt.args))
+		if failed || !json.Valid([]byte(text)) {
+			t.Fatalf("%s: invalid text: %s", tt.name, text)
+		}
+		for _, fragment := range tt.want {
+			if !strings.Contains(text, fragment) {
+				t.Errorf("%s: missing %s in %s", tt.name, fragment, text)
+			}
+		}
+		for _, fragment := range tt.excluded {
+			if strings.Contains(text, fragment) {
+				t.Errorf("%s: unexpected %s in %s", tt.name, fragment, text)
+			}
+		}
+	}
+	for _, fragment := range []string{"request_id", "upstream_status", "duration_ms", "bytes_out", "truncated", "error_code"} {
+		if !strings.Contains(logs.String(), fragment) {
+			t.Errorf("missing structured log field %s", fragment)
+		}
+	}
+	if strings.Contains(logs.String(), testToken) || strings.Contains(logs.String(), "fake-secret") {
+		t.Fatal("credential leaked into logs")
+	}
+}
+
+func TestInvalidArguments(t *testing.T) {
+	server := newService(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("invalid arguments reached upstream")
+	}, io.Discard)
+	h := server.Handler()
+	for _, tt := range [][2]string{
+		{tools.Summary, `{"extra":1}`}, {tools.Sensors, `null`}, {tools.Sensors, `[]`},
+		{tools.Alerts, `{"since":-1}`}, {tools.Alerts, `{"since":"1"}`}, {tools.Alerts, `{"Since":1}`},
+		{tools.Cudy, `{"days":null}`}, {tools.Cudy, `{"days":1.5}`}, {tools.Cudy, `{"days":1,"days":2}`},
+		{"get_other", `{}`},
+	} {
+		rec := call(h, tt[0], tt[1])
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"code":-32602`) {
+			t.Errorf("%s %s returned %d %s", tt[0], tt[1], rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestTruncationFailureAndMetrics(t *testing.T) {
+	server := newService(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/alerts" {
+			fmt.Fprintf(w, `{"alerts":[{"message":%q}]}`, "sk-secret "+strings.Repeat("界", sanitize.MaxOutput))
+			return
+		}
+		w.WriteHeader(403)
+		fmt.Fprint(w, "secret upstream error")
+	}, io.Discard)
+	h := server.Handler()
+	text, failed, size := result(t, call(h, tools.Alerts, ""))
+	if failed || size > sanitize.MaxOutput || !strings.HasSuffix(text, "[output truncated]") || strings.Contains(text, "sk-secret") {
+		t.Fatalf("invalid truncated result: failed=%v size=%d", failed, size)
+	}
+	text, failed, _ = result(t, call(h, tools.Summary, ""))
+	if !failed || !strings.Contains(text, "upstream_http") || strings.Contains(text, "secret upstream error") {
+		t.Fatalf("invalid upstream failure result: %s", text)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	for _, value := range []string{
+		`mcp_readonly_tool_calls_total{tool="get_watchdog_alerts"} 1`,
+		`mcp_readonly_tool_redactions_total{tool="get_watchdog_alerts"} 1`,
+		`mcp_readonly_tool_truncations_total{tool="get_watchdog_alerts"} 1`,
+		`mcp_readonly_tool_errors_total{tool="get_cluster_summary"} 1`,
+		`mcp_readonly_tool_duration_seconds_bucket{tool="get_cluster_summary",le="+Inf"} 1`,
+	} {
+		if !strings.Contains(rec.Body.String(), value) {
+			t.Errorf("missing metric %s", value)
+		}
+	}
+}

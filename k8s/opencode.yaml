@@ -43,6 +43,12 @@ spec:
                 secretKeyRef:
                   name: ai-control
                   key: LITELLM_INFERENCE_KEY
+            - name: MCP_READONLY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: mcp-readonly
+                  key: MCP_READONLY_TOKEN
+                  optional: true
             - name: OPENCODE_SERVER_USERNAME
               valueFrom:
                 secretKeyRef:

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -270,6 +271,14 @@ func Generate(aliases, free []string) map[string]any {
 		enabled = append(enabled, "opencode")
 	}
 	result := map[string]any{"$schema": "https://opencode.ai/config.json", "enabled_providers": enabled, "provider": providers}
+	if url := os.Getenv("OPENCODE_MCP_READONLY_URL"); url != "" {
+		result["mcp"] = map[string]any{
+			"homelab": map[string]any{
+				"type": "remote", "url": url, "enabled": true, "oauth": false, "timeout": 10000,
+				"headers": map[string]string{"Authorization": "Bearer {env:MCP_READONLY_TOKEN}"},
+			},
+		}
+	}
 	result["permission"] = map[string]any{
 		"*": "allow", "bash": "deny", "external_directory": "deny", "doom_loop": "deny",
 		"question": "deny", "plan_enter": "deny", "plan_exit": "deny",

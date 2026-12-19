@@ -5,6 +5,7 @@ resources:
   - ingresses.yaml
   - litellm-config.yaml
   - litellm.yaml
+  - mcp-readonly.yaml
   - networkpolicies.yaml
   - ollama-models-pvc.yaml
   - ollama.yaml
