@@ -27,7 +27,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: ai-control
-          image: ghcr.io/zaawi/llm-router-ai-control:f560894b5f5ffabb7412dd0ff3e9a42a1687ee55
+          image: ghcr.io/zaawi/llm-router-ai-control:2aab1fade413aead10c89d57c96120170d5c6812
           imagePullPolicy: Always
           securityContext:
             allowPrivilegeEscalation: false
