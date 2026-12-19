@@ -44,7 +44,7 @@ func main() {
 	if store.Migrate(initCtx, c.Free) != nil {
 		log.Fatal("database migration failed")
 	}
-	if _, err = pool.ExecContext(initCtx, "UPDATE ai_task_runs SET status='interrupted',finished_at=now() WHERE status='running'"); err != nil {
+	if err := store.RecoverRuns(initCtx); err != nil {
 		log.Fatal("run recovery failed")
 	}
 	if os.Getenv("KUBERNETES_SERVICE_HOST") != "" {
@@ -54,7 +54,8 @@ func main() {
 	}
 	stop()
 	s := &scheduler.Scheduler{
-		Store: store,
+		Store:        store,
+		MaxAgentRuns: c.MaxAgentRuns,
 		Router: scheduler.Router{
 			Local:   litellm.Client{Base: config.Local},
 			Gateway: litellm.Client{Base: config.Gateway, Key: c.Inference},

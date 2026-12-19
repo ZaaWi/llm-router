@@ -17,9 +17,17 @@ import (
 )
 
 type Client struct {
-	Usage func(int64, int64)
-	Base  string
-	Auth  transport.Auth
+	Usage    func(int64, int64)
+	Progress func(context.Context, Progress)
+	Base     string
+	Auth     transport.Auth
+}
+
+type Progress struct {
+	Session   string
+	Event     *db.OpenCodeEvent
+	In, Out   int64
+	HasTokens bool
 }
 
 func (c Client) Health(ctx context.Context) error {
@@ -44,10 +52,25 @@ func (c Client) Run(ctx context.Context, provider, model, prompt string) (string
 	promptCtx, cancelPrompt := context.WithCancel(ctx)
 	defer cancelPrompt()
 	streamCtx, stopStream := context.WithCancel(ctx)
-	defer stopStream()
 	ready := make(chan error, 1)
 	stepFinished := make(chan struct{}, 1)
 	done := make(chan watchResult, 1)
+	result := done
+	completed := false
+	defer func() {
+		stopStream()
+		if result != nil {
+			<-result
+		}
+		if !completed {
+			abort, stop := context.WithTimeout(context.Background(), 3*time.Second)
+			defer stop()
+			_ = c.Auth.Do(abort, "POST", base+"/abort", nil, nil)
+		}
+	}()
+	if c.Progress != nil {
+		c.Progress(streamCtx, Progress{Session: s.ID})
+	}
 	go func() { done <- c.watch(streamCtx, cancelPrompt, s.ID, ready, stepFinished) }()
 	timer := time.NewTimer(3 * time.Second)
 	defer timer.Stop()
@@ -95,6 +118,7 @@ func (c Client) Run(ctx context.Context, provider, model, prompt string) (string
 	}
 	stopStream()
 	res := <-done
+	result = nil
 	hadSSEStepTokens := res.sawStepTokens
 	last := res.last
 	for _, p := range reply.Parts {
@@ -117,9 +141,6 @@ func (c Client) Run(ctx context.Context, provider, model, prompt string) (string
 		}
 	}
 	if err != nil || blocked(last) {
-		abort, stop := context.WithTimeout(context.Background(), 3*time.Second)
-		defer stop()
-		_ = c.Auth.Do(abort, "POST", base+"/abort", nil, nil)
 		if blocked(last) {
 			return "", s.ID, last, errors.New("OpenCode tool blocked by headless permission policy")
 		}
@@ -150,6 +171,7 @@ func (c Client) Run(ctx context.Context, provider, model, prompt string) (string
 	if text == "" {
 		return "", s.ID, last, transport.ErrUpstream
 	}
+	completed = true
 	return c.Auth.Redact(text), s.ID, last, nil
 }
 

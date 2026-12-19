@@ -9,6 +9,7 @@ import (
 	"github.com/zaawi/llm-router/ai-control/internal/opencode"
 	"github.com/zaawi/llm-router/ai-control/internal/sources"
 	"github.com/zaawi/llm-router/ai-control/internal/transport"
+	"log"
 	"strings"
 	"time"
 )
@@ -65,7 +66,7 @@ func Direct(m db.Model) string {
 	}
 	return m.Alias
 }
-func (r Router) attempt(ctx context.Context, t db.Task, m db.Model, v *db.Trace) (string, error) {
+func (s *Scheduler) attempt(ctx context.Context, runID int64, t db.Task, m db.Model, v *db.Trace) (string, error) {
 	ctx, stop := context.WithTimeout(ctx, time.Duration(m.Timeout)*time.Second)
 	defer stop()
 	v.Provider = m.Provider
@@ -82,16 +83,35 @@ func (r Router) attempt(ctx context.Context, t db.Task, m db.Model, v *db.Trace)
 		if m.Runtime == "opencode" {
 			p, id = "opencode", m.Upstream
 		}
-		r.Agent.Usage = usage
-		out, session, event, err := r.Agent.Run(ctx, p, id, t.Prompt)
+		agent := s.Router.Agent
+		agent.Usage = usage
+		if runID != 0 {
+			baseIn, baseOut := v.In, v.Out
+			agent.Progress = func(ctx context.Context, p opencode.Progress) {
+				in, out := baseIn, baseOut
+				if p.HasTokens {
+					if baseIn != nil {
+						p.In += *baseIn
+						p.Out += *baseOut
+					}
+					in, out = &p.In, &p.Out
+				}
+				record, stop := context.WithTimeout(ctx, time.Second)
+				defer stop()
+				if err := s.Store.OpenCodeProgress(record, runID, p.Session, p.Event, in, out); err != nil && ctx.Err() == nil {
+					log.Printf("run %d progress recording failed", runID)
+				}
+			}
+		}
+		out, session, event, err := agent.Run(ctx, p, id, t.Prompt)
 		if session != "" {
 			v.OpenCodeSession, v.OpenCodeEvent = session, event
 		}
 		return out, err
 	}
-	c, id := r.Gateway, Direct(m)
+	c, id := s.Router.Gateway, Direct(m)
 	if m.Runtime == "ollama" {
-		c, id = r.Local, m.Upstream
+		c, id = s.Router.Local, m.Upstream
 	}
 	c.Usage = usage
 	out, _, err := c.Chat(ctx, id, t.Prompt)
@@ -100,7 +120,7 @@ func (r Router) attempt(ctx context.Context, t db.Task, m db.Model, v *db.Trace)
 	}
 	return out, err
 }
-func (s *Scheduler) execute(ctx context.Context, t db.Task) (string, string, db.Trace, error) {
+func (s *Scheduler) execute(ctx context.Context, runID int64, t db.Task) (string, string, db.Trace, error) {
 	v := db.Trace{}
 	models, err := s.Store.Models(ctx)
 	if err != nil || !Valid(t, models) {
@@ -124,7 +144,7 @@ func (s *Scheduler) execute(ctx context.Context, t db.Task) (string, string, db.
 	}
 	m := Lookup(models, t.Model)
 	v.Initial = m.Provider
-	out, err := s.Router.attempt(ctx, t, m, &v)
+	out, err := s.attempt(ctx, runID, t, m, &v)
 	if err != nil && ctx.Err() == nil && m.Fallback != nil {
 		reason := m.Provider + ": " + err.Error()
 		if v.OpenCodeSession != "" {
@@ -137,7 +157,7 @@ func (s *Scheduler) execute(ctx context.Context, t db.Task) (string, string, db.
 		v.Triggered = true
 		v.Reason = &reason
 		m = Lookup(models, *m.Fallback)
-		out, err = s.Router.attempt(ctx, t, m, &v)
+		out, err = s.attempt(ctx, runID, t, m, &v)
 	}
 	if err != nil {
 		return "", m.Alias, v, fmt.Errorf("%s: %w", m.Provider, err)

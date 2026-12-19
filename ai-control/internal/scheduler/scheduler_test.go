@@ -269,7 +269,7 @@ func TestExplicitFallback(t *testing.T) {
 	task.Model = m.Alias
 	task.Class = "B"
 	task.Delivery = "history"
-	_, used, v, e := s.execute(ctx, task)
+	_, used, v, e := s.execute(ctx, 0, task)
 	if e == nil || v.Triggered || used != m.Alias || !strings.Contains(e.Error(), "rate limited") {
 		t.Fatal("missing original provider error")
 	}
@@ -289,11 +289,11 @@ func TestExplicitFallback(t *testing.T) {
 	if _, e = store.Enqueue(ctx, id, "", nil); e != nil {
 		t.Fatal("enqueue")
 	}
-	rid, claimed, e := store.Claim(ctx)
+	rid, claimed, e := store.Claim(ctx, true)
 	if e != nil {
 		t.Fatal("claim")
 	}
-	out, used, v, e := s.execute(ctx, claimed)
+	out, used, v, e := s.execute(ctx, rid, claimed)
 	if e != nil || out != "done" || used != local || !v.Triggered || v.Reason == nil || !strings.Contains(*v.Reason, "429") {
 		t.Fatal("explicit fallback")
 	}
@@ -307,7 +307,7 @@ func TestExplicitFallback(t *testing.T) {
 	if _, e = store.Enqueue(ctx, id, "", nil); e != nil {
 		t.Fatal("enqueue diagnostic run")
 	}
-	rid, _, e = store.Claim(ctx)
+	rid, _, e = store.Claim(ctx, true)
 	if e != nil {
 		t.Fatal("claim diagnostic run")
 	}

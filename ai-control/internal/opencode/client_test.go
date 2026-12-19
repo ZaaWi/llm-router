@@ -61,6 +61,42 @@ func TestSession(t *testing.T) {
 	}
 }
 
+func TestTimeoutWhileConnectingEventStream(t *testing.T) {
+	closed := make(chan struct{})
+	aborted := make(chan struct{})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/session":
+			fmt.Fprint(w, `{"id":"ses_connecting"}`)
+		case "/event":
+			<-r.Context().Done()
+			close(closed)
+		case "/session/ses_connecting/abort":
+			close(aborted)
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+	_, id, _, err := (Client{Base: srv.URL}).Run(ctx, "gateway", "route", "test")
+	if id != "ses_connecting" || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected deadline for session awaiting stream connection, got id=%s err=%v", id, err)
+	}
+	select {
+	case <-aborted:
+	default:
+		t.Fatal("session was not aborted before returning")
+	}
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("SSE connection was left open")
+	}
+}
+
 func TestSessionFailureDiagnostics(t *testing.T) {
 	for _, tc := range []struct {
 		name, next, status, permission string

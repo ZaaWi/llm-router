@@ -46,6 +46,18 @@ func withID(f func(http.ResponseWriter, *http.Request, int64)) http.HandlerFunc 
 	}
 }
 
+func acceptedRuns(w http.ResponseWriter, ids []int64, err error) {
+	type acceptedRun struct {
+		ID     int64  `json:"id"`
+		Status string `json:"status"`
+	}
+	runs := make([]acceptedRun, 0, len(ids))
+	for _, id := range ids {
+		runs = append(runs, acceptedRun{ID: id, Status: "queued"})
+	}
+	reply(w, http.StatusAccepted, runs, err)
+}
+
 func New(token string, s *scheduler.Scheduler) http.Handler {
 	mux := http.NewServeMux()
 	plane(mux, s, "")
@@ -79,7 +91,7 @@ func New(token string, s *scheduler.Scheduler) http.Handler {
 		if err == nil && len(ids) == 0 {
 			err = sql.ErrNoRows
 		}
-		reply(w, 202, ids, err)
+		acceptedRuns(w, ids, err)
 	}))
 	mux.HandleFunc("POST /v1/events/{name}", func(w http.ResponseWriter, r *http.Request) {
 		name := r.PathValue("name")
@@ -88,7 +100,7 @@ func New(token string, s *scheduler.Scheduler) http.Handler {
 			return
 		}
 		ids, err := s.Store.Enqueue(r.Context(), 0, name, nil)
-		reply(w, 202, ids, err)
+		acceptedRuns(w, ids, err)
 	})
 	mux.HandleFunc("GET /v1/runs", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("summary") == "true" {

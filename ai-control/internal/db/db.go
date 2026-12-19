@@ -153,14 +153,42 @@ ON CONFLICT DO NOTHING RETURNING id`, trigger, minute, id, event)
 	return ids, rows.Err()
 }
 
-func (s Store) Claim(ctx context.Context) (int64, Task, error) {
+func (s Store) Claim(ctx context.Context, allowAgent bool) (int64, Task, error) {
 	var t Task
 	var id int64
 	err := s.QueryRowContext(ctx, `UPDATE ai_task_runs r SET status='running',started_at=now(),requested_model=t.model,model_used=t.model
 FROM ai_tasks t WHERE t.id=r.task_id AND r.id=(
- SELECT id FROM ai_task_runs WHERE status='queued' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
-RETURNING r.id,t.id,t.name,t.class,t.model,t.execution_mode,t.prompt,t.cron,t.event,t.timeout_seconds,t.context_sources,t.delivery`).Scan(&id, &t.ID, &t.Name, &t.Class, &t.Model, &t.Runner, &t.Prompt, &t.Cron, &t.Event, &t.Timeout, jsonColumn{&t.Sources}, &t.Delivery)
+ SELECT q.id FROM ai_task_runs q JOIN ai_tasks task ON task.id=q.task_id
+ WHERE q.status='queued' AND ($1 OR task.execution_mode='chat')
+ ORDER BY q.id LIMIT 1 FOR UPDATE OF q SKIP LOCKED)
+RETURNING r.id,t.id,t.name,t.class,t.model,t.execution_mode,t.prompt,t.cron,t.event,t.timeout_seconds,t.context_sources,t.delivery`, allowAgent).Scan(&id, &t.ID, &t.Name, &t.Class, &t.Model, &t.Runner, &t.Prompt, &t.Cron, &t.Event, &t.Timeout, jsonColumn{&t.Sources}, &t.Delivery)
 	return id, t, err
+}
+
+func (s Store) RecoverRuns(ctx context.Context) error {
+	_, err := s.ExecContext(ctx, `UPDATE ai_task_runs SET status='aborted',finished_at=now(),
+ duration_ms=GREATEST(0, floor(extract(epoch FROM (now()-started_at))*1000)::bigint),
+ error_text='Run aborted after AI Control restarted.'
+WHERE status IN ('queued','running')`)
+	return err
+}
+
+func (s Store) CancelQueued(ctx context.Context, id int64) error {
+	return s.QueryRowContext(ctx, `UPDATE ai_task_runs r SET finished_at=now(),duration_ms=0,
+ status=CASE WHEN t.execution_mode='agent' THEN 'aborted' ELSE 'cancelled' END,
+ error_text=CASE WHEN t.execution_mode='agent' THEN 'Run aborted.' ELSE 'Run cancelled.' END
+FROM ai_tasks t WHERE r.task_id=t.id AND r.id=$1 AND r.status='queued' RETURNING r.id`, id).Scan(&id)
+}
+
+func (s Store) OpenCodeProgress(ctx context.Context, id int64, session string, event *OpenCodeEvent, in, out *int64) error {
+	data, err := json.Marshal(event)
+	if err != nil {
+		return err
+	}
+	_, err = s.ExecContext(ctx, `UPDATE ai_task_runs SET opencode_session_id=$2,
+ opencode_last_event=NULLIF($3::jsonb,'null'::jsonb),tokens_in=$4,tokens_out=$5
+WHERE id=$1 AND status='running'`, id, session, data, in, out)
+	return err
 }
 
 func (s Store) Finish(ctx context.Context, id int64, status, output, model, message string, traces ...Trace) error {

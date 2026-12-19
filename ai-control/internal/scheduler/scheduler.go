@@ -14,6 +14,7 @@ import (
 
 	"github.com/robfig/cron/v3"
 
+	"github.com/zaawi/llm-router/ai-control/internal/config"
 	"github.com/zaawi/llm-router/ai-control/internal/db"
 	"github.com/zaawi/llm-router/ai-control/internal/litellm"
 	"github.com/zaawi/llm-router/ai-control/internal/opencode"
@@ -50,22 +51,26 @@ func Valid(t db.Task, models []db.Model) bool {
 }
 
 type Scheduler struct {
-	Store  db.Store
-	Router Router
-	mu     sync.Mutex
-	active map[int64]context.CancelFunc
+	Store        db.Store
+	Router       Router
+	MaxAgentRuns int
+	mu           sync.Mutex
+	active       map[int64]activeRun
+}
+
+type activeRun struct {
+	cancel context.CancelFunc
+	agent  bool
 }
 
 func (s *Scheduler) Cancel(ctx context.Context, id int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.Store.Finish(ctx, id, "cancelled", "", "", "Run cancelled."); err != nil {
-		return err
+	if run, ok := s.active[id]; ok {
+		run.cancel()
+		return nil
 	}
-	if stop := s.active[id]; stop != nil {
-		stop()
-	}
-	return nil
+	return s.Store.CancelQueued(ctx, id)
 }
 
 func (s *Scheduler) schedule(ctx context.Context, minute time.Time) error {
@@ -86,6 +91,7 @@ func (s *Scheduler) schedule(ctx context.Context, minute time.Time) error {
 
 // Run owns all active contexts in the singleton Recreate deployment.
 func (s *Scheduler) Run(ctx context.Context) {
+	agentLimit := min(max(1, s.MaxAgentRuns), config.MaxConcurrentRuns)
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	ticker := time.NewTicker(time.Second)
@@ -103,11 +109,17 @@ func (s *Scheduler) Run(ctx context.Context) {
 		}
 		for tick.Err() == nil {
 			s.mu.Lock()
-			if len(s.active) >= 4 {
+			if len(s.active) >= config.MaxConcurrentRuns {
 				s.mu.Unlock()
 				break
 			}
-			id, t, err := s.Store.Claim(tick)
+			agents := 0
+			for _, run := range s.active {
+				if run.agent {
+					agents++
+				}
+			}
+			id, t, err := s.Store.Claim(tick, agents < agentLimit)
 			if err != nil {
 				s.mu.Unlock()
 				if !errors.Is(err, sql.ErrNoRows) {
@@ -117,13 +129,16 @@ func (s *Scheduler) Run(ctx context.Context) {
 			}
 			run, cancel := context.WithTimeout(ctx, time.Duration(t.Timeout)*time.Second)
 			if s.active == nil {
-				s.active = make(map[int64]context.CancelFunc)
+				s.active = make(map[int64]activeRun)
 			}
-			s.active[id] = cancel
+			s.active[id] = activeRun{cancel: cancel, agent: t.Runner == "agent"}
 			s.mu.Unlock()
 			wg.Go(func() {
 				defer cancel()
-				output, model, trace, err := s.execute(run, t)
+				output, model, trace, err := s.execute(run, id, t)
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				defer delete(s.active, id)
 				status := outcome(run, err)
 				var message string
 				switch status {
@@ -136,6 +151,9 @@ func (s *Scheduler) Run(ctx context.Context) {
 					}
 				case "cancelled":
 					message = "Run cancelled."
+					if t.Runner == "agent" {
+						status, message = "aborted", "Run aborted."
+					}
 				}
 				if status == "failed" || status == "timed_out" {
 					if details := opencode.Describe(trace.OpenCodeEvent); details != "" {
@@ -155,9 +173,6 @@ func (s *Scheduler) Run(ctx context.Context) {
 				if err := s.Store.Finish(record, id, status, output, model, message, trace); err != nil && !errors.Is(err, sql.ErrNoRows) {
 					log.Printf("run %d recording failed", id)
 				}
-				s.mu.Lock()
-				delete(s.active, id)
-				s.mu.Unlock()
 			})
 		}
 		stop()

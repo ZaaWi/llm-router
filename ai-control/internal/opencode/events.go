@@ -225,6 +225,7 @@ func (c Client) watch(ctx context.Context, cancelPrompt context.CancelFunc, id s
 			continue
 		}
 		p := e.Properties
+		previous := res.last
 		switch e.Type {
 		case "message.part.updated":
 			if p.Part.SessionID != id {
@@ -264,6 +265,9 @@ func (c Client) watch(ctx context.Context, cancelPrompt context.CancelFunc, id s
 			if p.SessionID == id && res.last == nil {
 				res.last = &db.OpenCodeEvent{Type: e.Type, Status: "error"}
 			}
+		}
+		if c.Progress != nil && res.last != previous {
+			c.Progress(ctx, Progress{Session: id, Event: res.last, In: res.in, Out: res.out, HasTokens: res.sawStepTokens})
 		}
 		if blocked(res.last) {
 			cancelPrompt()
