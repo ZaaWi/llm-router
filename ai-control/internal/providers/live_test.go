@@ -8,6 +8,20 @@ import (
 	"testing"
 )
 
+func TestGeminiMissingKey(t *testing.T) {
+	if Env["gemini"] != "GEMINI_API_KEY" {
+		t.Fatal("Gemini environment mapping differs from LiteLLM")
+	}
+	for _, c := range []Client{{}, {Keys: map[string][]byte{"GEMINI_API_KEY": {}}}} {
+		if status, err := c.Status(t.Context(), "gemini", true); err == nil || status.Configured || status.Health != "missing" {
+			t.Fatalf("unexpected status: %+v", status)
+		}
+		if _, err := c.Models(t.Context(), "gemini", ""); err == nil || err.Error() != "provider key missing" {
+			t.Fatal("Gemini model listing must require a configured key")
+		}
+	}
+}
+
 func TestNativeDiscovery(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if _, _, ok := r.BasicAuth(); !ok {

@@ -10,6 +10,9 @@ import (
 func TestRender(t *testing.T) {
 	m := db.Model{Alias: "route", Enabled: true, Provider: "openrouter", Runtime: "litellm", Upstream: "vendor/name"}
 	l, _ := Render([]db.Model{m}, nil)
+	if router := l["router_settings"].(obj); router["num_retries"] != 2 || router["routing_strategy"] != "simple-shuffle" {
+		t.Fatalf("unexpected router settings: %v", router)
+	}
 	if _, ok := l["router_settings"].(obj)["fallbacks"]; ok {
 		t.Fatal("implicit fallback")
 	}
@@ -19,6 +22,26 @@ func TestRender(t *testing.T) {
 	b, _ := json.Marshal(o)
 	if l["router_settings"].(obj)["fallbacks"] == nil || !strings.Contains(string(b), "route--direct") || !strings.Contains(string(b), "big-pickle") || strings.Contains(string(b), "MASTER") {
 		t.Fatal("bad runtime configuration")
+	}
+}
+
+func TestGeminiRoutes(t *testing.T) {
+	for _, tc := range []struct{ profile, env string }{
+		{"", "GEMINI_API_KEY"},
+		{"Ops", "GEMINI_API_KEY_PROFILE_4f7073"},
+	} {
+		model := db.Model{Alias: "studio", Enabled: true, Provider: "gemini", Runtime: "litellm", Upstream: "gemini-2.5-flash", Profile: tc.profile}
+		config, _ := Render([]db.Model{model}, nil)
+		rows := config["model_list"].([]obj)
+		if len(rows) != 2 || rows[0]["model_name"] != "studio" || rows[1]["model_name"] != "studio--direct" {
+			t.Fatal("Gemini must have a public and direct route")
+		}
+		for _, row := range rows {
+			params := row["litellm_params"].(obj)
+			if params["model"] != "gemini/gemini-2.5-flash" || params["api_key"] != "os.environ/"+tc.env {
+				t.Fatal("unexpected Gemini model or key reference")
+			}
+		}
 	}
 }
 

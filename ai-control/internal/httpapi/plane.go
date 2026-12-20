@@ -173,9 +173,10 @@ func plane(mux *http.ServeMux, s *scheduler.Scheduler, zenCatalogURL string) {
 			}
 			reply(w, 200, v, nil)
 		default:
-			list := make([]providers.Status, 4)
+			ids := []string{"openrouter", "nvidia", "gemini", "ollama", "opencode"}
+			list := make([]providers.Status, len(ids))
 			var wg sync.WaitGroup
-			for i, p := range []string{"openrouter", "nvidia", "ollama", "opencode"} {
+			for i, p := range ids {
 				wg.Go(func() { list[i], _ = client.Status(ctx, p, true) })
 			}
 			wg.Wait()

@@ -28,6 +28,9 @@ var profileSchema string
 //go:embed 006_task_system_instructions.sql
 var taskInstructions string
 
+//go:embed 007_run_execution_mode.sql
+var runExecutionMode string
+
 type Store struct{ *sql.DB }
 
 type Task struct {
@@ -63,6 +66,7 @@ type Run struct {
 	TaskName string     `json:"task_name,omitempty"`
 	Trigger  string     `json:"trigger"`
 	Status   string     `json:"status"`
+	Mode     string     `json:"execution_mode"`
 	Created  time.Time  `json:"created_at"`
 	Started  *time.Time `json:"started_at,omitempty"`
 	Finished *time.Time `json:"finished_at,omitempty"`
@@ -88,7 +92,7 @@ func (s Store) Migrate(ctx context.Context, free []string) error {
 	if firstProfiles {
 		script += "\n" + profileSchema
 	}
-	script += "\n" + taskInstructions
+	script += "\n" + taskInstructions + "\n" + runExecutionMode
 	if fresh {
 		script = schema + "\n" + script
 	}
@@ -156,8 +160,8 @@ func (s Store) Enqueue(ctx context.Context, id int64, event string, minute *time
 	} else if event != "" {
 		trigger = "event"
 	}
-	rows, err := s.QueryContext(ctx, `INSERT INTO ai_task_runs(task_id,trigger_type,scheduled_at,requested_model,mcp_profile_name)
-SELECT t.id,$1,$2,t.model,m.name FROM ai_tasks t LEFT JOIN ai_mcp_profiles m ON t.mcp_profile_id=m.id
+	rows, err := s.QueryContext(ctx, `INSERT INTO ai_task_runs(task_id,trigger_type,scheduled_at,requested_model,mcp_profile_name,execution_mode)
+SELECT t.id,$1,$2,t.model,m.name,t.execution_mode FROM ai_tasks t LEFT JOIN ai_mcp_profiles m ON t.mcp_profile_id=m.id
 WHERE t.enabled AND (t.id=$3 OR ($4<>'' AND t.event=$4))
 ON CONFLICT DO NOTHING RETURNING id`, trigger, minute, id, event)
 	if err != nil {
@@ -183,10 +187,10 @@ FROM ai_tasks t
 LEFT JOIN ai_mcp_profiles m ON t.mcp_profile_id=m.id
 LEFT JOIN ai_context_profiles c ON t.context_profile_id=c.id
 WHERE t.id=r.task_id AND r.id=(
- SELECT q.id FROM ai_task_runs q JOIN ai_tasks task ON task.id=q.task_id
- WHERE q.status='queued' AND ($1 OR task.execution_mode='chat')
+ SELECT q.id FROM ai_task_runs q
+ WHERE q.status='queued' AND ($1 OR q.execution_mode='chat')
  ORDER BY q.id LIMIT 1 FOR UPDATE OF q SKIP LOCKED)
-RETURNING r.id,t.id,t.name,t.class,t.model,t.execution_mode,t.prompt,t.cron,t.event,t.timeout_seconds,t.context_sources,t.delivery,t.mcp_profile_id,t.context_profile_id,t.system_instructions,
+RETURNING r.id,t.id,t.name,t.class,t.model,r.execution_mode,t.prompt,t.cron,t.event,t.timeout_seconds,t.context_sources,t.delivery,t.mcp_profile_id,t.context_profile_id,t.system_instructions,
  CASE WHEN m.id IS NULL THEN 'null'::jsonb ELSE to_jsonb(m) END,
  CASE WHEN c.id IS NULL THEN 'null'::jsonb ELSE to_jsonb(c) END`, allowAgent).Scan(&id, &t.ID, &t.Name, &t.Class, &t.Model, &t.Runner, &t.Prompt, &t.Cron, &t.Event, &t.Timeout, jsonColumn{&t.Sources}, &t.Delivery, &t.MCPProfileID, &t.ContextProfileID, &t.SystemInstructions, jsonColumn{&t.MCP}, jsonColumn{&t.Context})
 	return id, t, err
@@ -202,9 +206,9 @@ WHERE status IN ('queued','running')`)
 
 func (s Store) CancelQueued(ctx context.Context, id int64) error {
 	return s.QueryRowContext(ctx, `UPDATE ai_task_runs r SET finished_at=now(),duration_ms=0,
- status=CASE WHEN t.execution_mode='agent' THEN 'aborted' ELSE 'cancelled' END,
- error_text=CASE WHEN t.execution_mode='agent' THEN 'Run aborted.' ELSE 'Run cancelled.' END
-FROM ai_tasks t WHERE r.task_id=t.id AND r.id=$1 AND r.status='queued' RETURNING r.id`, id).Scan(&id)
+ status=CASE WHEN r.execution_mode='agent' THEN 'aborted' ELSE 'cancelled' END,
+ error_text=CASE WHEN r.execution_mode='agent' THEN 'Run aborted.' ELSE 'Run cancelled.' END
+WHERE r.id=$1 AND r.status='queued' RETURNING r.id`, id).Scan(&id)
 }
 
 func (s Store) OpenCodeProgress(ctx context.Context, id int64, session string, event *OpenCodeEvent, in, out *int64, tools []string) error {
@@ -245,7 +249,7 @@ func (s Store) RunSummaries(ctx context.Context) ([]Run, error) {
 }
 
 func (s Store) queryRuns(ctx context.Context, id int64, full bool) ([]Run, error) {
-	rows, err := s.QueryContext(ctx, `SELECT id,coalesce(task_id,deleted_task_id),coalesce((SELECT name FROM ai_tasks WHERE id=r.task_id),''),trigger_type,status,created_at,started_at,finished_at,
+	rows, err := s.QueryContext(ctx, `SELECT id,coalesce(task_id,deleted_task_id),coalesce((SELECT name FROM ai_tasks WHERE id=r.task_id),''),trigger_type,status,execution_mode,created_at,started_at,finished_at,
  CASE WHEN $2 THEN output_text END,error_text,duration_ms,model_used,coalesce(provider,''),requested_model,fallback_triggered,fallback_reason,context_sources_used,tokens_in,tokens_out,coalesce(opencode_session_id,''),coalesce(opencode_last_event,'null'::jsonb),coalesce(mcp_profile_name,''),mcp_tools_used
 FROM ai_task_runs r WHERE ($1::bigint=0 OR id=$1)
 AND ($2 OR status IN ('queued','running') OR id IN (
@@ -259,7 +263,7 @@ ORDER BY id DESC LIMIT CASE WHEN $2 THEN 100 END`, id, full)
 	list := []Run{}
 	for rows.Next() {
 		var r Run
-		if err := rows.Scan(&r.ID, &r.TaskID, &r.TaskName, &r.Trigger, &r.Status, &r.Created, &r.Started, &r.Finished, &r.Output, &r.Error, &r.Duration, &r.Model, &r.Provider, &r.Requested, &r.Triggered, &r.Reason, jsonColumn{&r.Sources}, &r.In, &r.Out, &r.OpenCodeSession, jsonColumn{&r.OpenCodeEvent}, &r.MCPProfileName, jsonColumn{&r.MCPTools}); err != nil {
+		if err := rows.Scan(&r.ID, &r.TaskID, &r.TaskName, &r.Trigger, &r.Status, &r.Mode, &r.Created, &r.Started, &r.Finished, &r.Output, &r.Error, &r.Duration, &r.Model, &r.Provider, &r.Requested, &r.Triggered, &r.Reason, jsonColumn{&r.Sources}, &r.In, &r.Out, &r.OpenCodeSession, jsonColumn{&r.OpenCodeEvent}, &r.MCPProfileName, jsonColumn{&r.MCPTools}); err != nil {
 			return nil, err
 		}
 		list = append(list, r)

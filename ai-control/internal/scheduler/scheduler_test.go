@@ -21,6 +21,17 @@ func sample() db.Task {
 	return db.Task{Name: "daily", Class: "A", Model: "local-private", Runner: "chat", Timeout: 5, Prompt: "summarize"}
 }
 
+func TestGeminiModelOK(t *testing.T) {
+	m := db.Model{Alias: "studio", Upstream: "gemini-2.5-flash", Runtime: "litellm", Provider: "gemini", Class: "B", Timeout: 30, Enabled: true}
+	if !ModelOK(m, nil) {
+		t.Fatal("Gemini is valid for Class B LiteLLM routing")
+	}
+	m.Class = "A"
+	if ModelOK(m, nil) {
+		t.Fatal("Gemini must not be allowed for Class A")
+	}
+}
+
 func TestPolicy(t *testing.T) {
 	models := []db.Model{}
 	for _, id := range Aliases {

@@ -35,7 +35,7 @@ data:
 
     router_settings:
       routing_strategy: simple-shuffle
-      num_retries: 0
+      num_retries: 2
 
     general_settings:
       master_key: os.environ/LITELLM_MASTER_KEY

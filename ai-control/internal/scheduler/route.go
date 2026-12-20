@@ -218,7 +218,7 @@ func ModelOK(m db.Model, all []db.Model) bool {
 			return false
 		}
 	case "litellm":
-		if m.Provider != "openrouter" && m.Provider != "nvidia" {
+		if m.Provider != "openrouter" && m.Provider != "nvidia" && m.Provider != "gemini" {
 			return false
 		}
 	case "opencode":

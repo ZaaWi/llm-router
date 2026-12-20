@@ -109,8 +109,8 @@ func Render(models []db.Model, free []string, profiles ...db.MCPProfile) (obj, o
 		case "ollama":
 			p["model"] = "ollama/" + m.Upstream
 			p["api_base"] = config.Local
-		case "openrouter":
-			p["model"] = "openrouter/" + m.Upstream
+		case "openrouter", "gemini":
+			p["model"] = m.Provider + "/" + m.Upstream
 			p["api_key"] = "os.environ/" + providers.Reference(m.Provider, m.Profile)
 		case "nvidia":
 			p["model"] = "nvidia_nim/" + m.Upstream
@@ -130,7 +130,7 @@ func Render(models []db.Model, free []string, profiles ...db.MCPProfile) (obj, o
 			list = append(list, obj{"model_name": name, "litellm_params": p})
 		}
 	}
-	router := obj{"num_retries": 0, "routing_strategy": "simple-shuffle"}
+	router := obj{"num_retries": 2, "routing_strategy": "simple-shuffle"}
 	if len(fallbacks) > 0 {
 		router["fallbacks"] = fallbacks
 	}

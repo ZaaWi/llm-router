@@ -11,13 +11,15 @@ import (
 	"github.com/zaawi/llm-router/ai-control/internal/transport"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 )
 
 const router = "https://openrouter.ai/api/v1"
 const nim = "https://integrate.api.nvidia.com/v1/models"
+const gemini = "https://generativelanguage.googleapis.com/v1beta/openai/models"
 
-var Env = map[string]string{"openrouter": "OPENROUTER_API_KEY", "nvidia": "NVIDIA_NIM_API_KEY"}
+var Env = map[string]string{"openrouter": "OPENROUTER_API_KEY", "nvidia": "NVIDIA_NIM_API_KEY", "gemini": "GEMINI_API_KEY"}
 
 type Client struct {
 	Profile       string
@@ -68,7 +70,7 @@ func (c Client) Status(ctx context.Context, id string, check bool) (Status, erro
 	switch id {
 	case "openrouter":
 		_, e = c.stats(ctx)
-	case "nvidia", "ollama":
+	case "nvidia", "gemini", "ollama":
 		_, e = c.Models(ctx, id, "")
 	case "opencode":
 		var h struct {
@@ -111,7 +113,7 @@ func (c Client) Models(ctx context.Context, id, filter string) ([]Item, error) {
 		}
 	}
 	switch id {
-	case "openrouter", "nvidia":
+	case "openrouter", "nvidia", "gemini":
 		var r struct {
 			Data []struct {
 				ID      string
@@ -120,19 +122,26 @@ func (c Client) Models(ctx context.Context, id, filter string) ([]Item, error) {
 			}
 		}
 		url := router + "/models"
-		if id == "nvidia" {
+		switch id {
+		case "nvidia":
 			url = nim
-			if c.auth(id).Bearer == "" {
-				return nil, errors.New("provider key missing")
-			}
+		case "gemini":
+			url = gemini
 		}
-		if e := c.auth(id).Do(ctx, "GET", url, nil, &r); e != nil {
+		auth := c.auth(id)
+		if id != "openrouter" && auth.Bearer == "" {
+			return nil, errors.New("provider key missing")
+		}
+		if e := auth.Do(ctx, "GET", url, nil, &r); e != nil {
 			return nil, e
 		}
 		if len(r.Data) == 0 {
 			return nil, errors.New("empty model catalog")
 		}
 		for _, m := range r.Data {
+			if id == "gemini" {
+				m.ID = strings.TrimPrefix(m.ID, "models/")
+			}
 			p, a := strconv.ParseFloat(m.Pricing.Prompt, 64)
 			q, b := strconv.ParseFloat(m.Pricing.Completion, 64)
 			add(m.ID, m.Context, a == nil && b == nil && p == 0 && q == 0)

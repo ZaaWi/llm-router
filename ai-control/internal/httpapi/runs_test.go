@@ -20,6 +20,100 @@ import (
 	"github.com/zaawi/llm-router/ai-control/internal/scheduler"
 )
 
+func TestRunExecutionModeSnapshot(t *testing.T) {
+	dsn := os.Getenv("AI_CONTROL_TEST_DSN")
+	if dsn == "" {
+		t.Skip("requires disposable PostgreSQL database")
+	}
+	pool, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal("open test database failed")
+	}
+	defer pool.Close()
+	pool.SetMaxOpenConns(1)
+	ctx, stop := context.WithTimeout(t.Context(), 15*time.Second)
+	defer stop()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err = pool.ExecContext(ctx, "CREATE SCHEMA run_mode_test; SET search_path TO run_mode_test")
+	check(err)
+	defer pool.ExecContext(context.Background(), "DROP SCHEMA run_mode_test CASCADE")
+	store := db.Store{DB: pool}
+	check(store.Migrate(ctx, nil))
+	task := db.Task{Name: "Editable", Class: "B", Model: "local-private", Runner: "agent", Prompt: "summarize", Timeout: 5, Delivery: "history"}
+	task.ID, err = store.Create(ctx, task)
+	check(err)
+
+	_, err = pool.ExecContext(ctx, "ALTER TABLE ai_task_runs DROP COLUMN execution_mode")
+	check(err)
+	legacy := func(sessionID *string) int64 {
+		t.Helper()
+		var id int64
+		check(pool.QueryRowContext(ctx, `INSERT INTO ai_task_runs(task_id,trigger_type,status,opencode_session_id)
+VALUES($1,'manual','succeeded',$2) RETURNING id`, task.ID, sessionID).Scan(&id))
+		return id
+	}
+	agent, empty := "ses_legacy", ""
+	want := map[int64]string{legacy(&agent): "agent", legacy(&empty): "chat", legacy(nil): "chat"}
+	check(store.Migrate(ctx, nil))
+
+	queued, err := store.Enqueue(ctx, task.ID, "", nil)
+	check(err)
+	if len(queued) != 1 {
+		t.Fatal("expected one queued run")
+	}
+	want[queued[0]] = "agent"
+	task.Runner = "chat"
+	check(store.Update(ctx, task))
+	if _, _, err := store.Claim(ctx, false); err != sql.ErrNoRows {
+		t.Fatal("chat worker must not claim the queued agent snapshot")
+	}
+	id, claimed, err := store.Claim(ctx, true)
+	check(err)
+	if id != queued[0] || claimed.Runner != "agent" {
+		t.Fatalf("unexpected claimed run %d with mode %q", id, claimed.Runner)
+	}
+	check(store.Finish(ctx, id, "failed", "", task.Model, "Failed before creating a session."))
+	check(store.Migrate(ctx, nil))
+
+	const token = "test-token"
+	api := New(token, &scheduler.Scheduler{Store: store})
+	get := func(path string, out any) {
+		t.Helper()
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/v1"+path, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		api.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET %s returned %d", path, w.Code)
+		}
+		check(json.NewDecoder(w.Body).Decode(out))
+	}
+	assertMode := func(run db.Run) {
+		t.Helper()
+		if want[run.ID] == "" || run.Mode != want[run.ID] {
+			t.Fatalf("run %d mode = %q, want %q", run.ID, run.Mode, want[run.ID])
+		}
+	}
+	for _, path := range []string{"/runs", "/runs?summary=true"} {
+		var runs []db.Run
+		get(path, &runs)
+		if len(runs) != len(want) {
+			t.Fatalf("GET %s returned %d runs, want %d", path, len(runs), len(want))
+		}
+		for _, run := range runs {
+			assertMode(run)
+		}
+	}
+	var run db.Run
+	get(fmt.Sprintf("/runs/%d", id), &run)
+	assertMode(run)
+}
+
 func TestAsyncAgentRuns(t *testing.T) {
 	dsn := os.Getenv("AI_CONTROL_TEST_DSN")
 	if dsn == "" {
