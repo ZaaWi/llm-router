@@ -313,12 +313,21 @@ func (s *Server) call(w http.ResponseWriter, r *http.Request, req request, profi
 		if errors.As(err, &failure) {
 			code = failure.Code
 		}
-		result := toolResult{[]content{{"text", "Unable to read upstream telemetry (" + code + ")."}}, true}
+		message := "Unable to read upstream telemetry (" + code + ")."
+		if errors.Is(err, tools.ErrPreviousLogsUnavailable) {
+			code = "logs_unavailable"
+			message = tools.ErrPreviousLogsUnavailable.Error() + " (" + code + ")."
+		}
+		result := toolResult{[]content{{"text", message}}, true}
 		encoded, _ := json.Marshal(result)
 		size = len(encoded)
 		write(w, http.StatusOK, req.ID, json.RawMessage(encoded), nil)
 	default:
-		rendition, count, clipped, err := s.redactor.Output(value)
+		firstField := ""
+		if name == tools.Alerts {
+			firstField = "checks"
+		}
+		rendition, count, clipped, err := s.redactor.Output(value, firstField)
 		if err != nil {
 			code = "output_error"
 			reject(w, http.StatusOK, req.ID, -32603, "Internal error")

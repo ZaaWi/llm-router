@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
 	"net/url"
 	"regexp"
 	"slices"
@@ -12,6 +14,8 @@ import (
 )
 
 const dnsLabelPattern = `^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`
+
+var ErrPreviousLogsUnavailable = errors.New("No previous terminated container logs available (pod may have 0 restarts)")
 
 var dnsLabel = regexp.MustCompile(dnsLabelPattern)
 var podLogNamespaces = []string{"backops", "llm-router", "monitoring"}
@@ -30,6 +34,9 @@ func (s Set) podLogs(ctx context.Context, raw json.RawMessage, limit int) (any, 
 	query.Set("tail", strconv.Itoa(tail))
 	response, status, err := fetch[podLogResponse](ctx, s.Client, s.Labops+"/api/internal/pods/logs?"+query.Encode())
 	if err != nil {
+		if query.Get("previous") == "true" && (status == http.StatusBadRequest || status == http.StatusNotFound) {
+			return nil, status, ErrPreviousLogsUnavailable
+		}
 		return nil, status, err
 	}
 	// Independently cap lines before the MCP output redactor enforces its byte budget.

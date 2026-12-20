@@ -222,6 +222,64 @@ func TestInvalidArguments(t *testing.T) {
 	}
 }
 
+func TestWatchdogAlertsPrioritizeChecksAndCapHistory(t *testing.T) {
+	server := newService(t, func(w http.ResponseWriter, r *http.Request) {
+		alerts := make([]map[string]any, 0, 25)
+		for timestamp := 25; timestamp > 0; timestamp-- {
+			alerts = append(alerts, map[string]any{"timestamp": timestamp, "message": "Recorded event"})
+		}
+		if r.URL.Query().Get("since") == "1" {
+			for _, alert := range alerts {
+				alert["message"] = strings.Repeat("history ", 250)
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"alerts": alerts,
+			"checks": []map[string]string{
+				{"rule_id": "disk", "status": "firing", "display_value": "98%", "message": "Disk almost full"},
+				{"rule_id": "network", "status": "ok"},
+			},
+		})
+	}, io.Discard)
+	h := server.Handler()
+	text, failed, _ := result(t, call(h, tools.Alerts, "{}"))
+	checksPos, alertsPos := strings.Index(text, `"checks":`), strings.Index(text, `"alerts":`)
+	var projected struct {
+		Checks []struct {
+			Status       string  `json:"status"`
+			DisplayValue *string `json:"display_value"`
+			Message      *string `json:"message"`
+		}
+		Alerts []struct{ Timestamp int }
+	}
+	if failed || checksPos < 0 || checksPos >= alertsPos || json.Unmarshal([]byte(text), &projected) != nil {
+		t.Fatal("expected a valid projection with checks before alerts")
+	}
+	if len(projected.Checks) != 2 {
+		t.Fatal("incorrect watchdog check projection")
+	}
+	firing, healthy := projected.Checks[0], projected.Checks[1]
+	if firing.Status != "firing" || firing.DisplayValue == nil || *firing.DisplayValue != "98%" ||
+		firing.Message == nil || *firing.Message != "Disk almost full" {
+		t.Fatal("firing check is missing its display value or message")
+	}
+	if healthy.DisplayValue != nil || healthy.Message != nil {
+		t.Fatal("empty optional fields were serialized")
+	}
+	if len(projected.Alerts) != 20 {
+		t.Fatalf("got %d alerts, want 20", len(projected.Alerts))
+	}
+	for i, alert := range projected.Alerts {
+		if alert.Timestamp != i+6 {
+			t.Fatalf("unexpected alert timestamp %d at position %d", alert.Timestamp, i)
+		}
+	}
+	text, failed, size := result(t, call(h, tools.Alerts, `{"since":1}`))
+	if failed || size > sanitize.MaxOutput || !strings.HasSuffix(text, "[output truncated]") || !strings.Contains(text, "Disk almost full") {
+		t.Fatal("long alert history crowded out watchdog check or exceeded output budget")
+	}
+}
+
 func TestTruncationFailureAndMetrics(t *testing.T) {
 	server := newService(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/alerts" {
@@ -260,7 +318,7 @@ func TestClusterOverview(t *testing.T) {
 		if r.Method != "GET" || r.URL.RequestURI() != "/api/overview" || r.Header.Get("Authorization") != "" {
 			t.Errorf("unexpected overview request: %s %s", r.Method, r.URL)
 		}
-		fmt.Fprint(w, `{"nodes":[{"name":"worker","ready":true}],"workloads":[{"name":"labops","ready":1}],"pods":[{"name":"labops-pod","containers":["labops"]}],"services":[{"name":"labops","ports":[8080]}],"warnings":[{"reason":"Failed","message":"password=hidden-value"}],"runtime":[{"fields":["MODE"],"config":"unexpected-config"}]}`)
+		fmt.Fprint(w, `{"nodes":[{"name":"worker","ready":true}],"workloads":[{"name":"labops","ready":1}],"pods":[{"name":"labops-pod","containers":["labops"],"restarts":3},{"name":"pending"}],"services":[{"name":"labops","ports":[8080]}],"warnings":[{"reason":"Failed","message":"password=hidden-value"}],"runtime":[{"fields":["MODE"],"config":"unexpected-config"}]}`)
 	}, io.Discard)
 	text, failed, size := result(t, call(server.Handler(), tools.Overview, "{}"))
 	for _, fragment := range []string{`"name":"worker"`, `"name":"labops"`, `"name":"labops-pod"`, `"ports":[8080]`, `"reason":"Failed"`, "REDACTED", "MODE"} {
@@ -270,6 +328,17 @@ func TestClusterOverview(t *testing.T) {
 	}
 	if failed || size > sanitize.MaxOutput || !json.Valid([]byte(text)) || strings.Contains(text, "hidden-value") || strings.Contains(text, "unexpected-config") {
 		t.Fatal("invalid overview result")
+	}
+	var projected struct {
+		Pods []struct {
+			Name     string
+			Restarts *int
+		}
+	}
+	if json.Unmarshal([]byte(text), &projected) != nil || len(projected.Pods) != 2 ||
+		projected.Pods[0].Restarts == nil || *projected.Pods[0].Restarts != 3 ||
+		projected.Pods[1].Restarts == nil || *projected.Pods[1].Restarts != 0 {
+		t.Fatal("active and zero restart counts must be included in the overview")
 	}
 }
 
@@ -334,6 +403,27 @@ func TestPodLogsBoundsAndRedaction(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), `"tool":"get_pod_logs"`) || strings.Contains(logs.String(), "first line") {
 		t.Fatal("structured logging exposed log body or omitted tool name")
+	}
+}
+
+func TestPreviousPodLogsUnavailable(t *testing.T) {
+	const message = "No previous terminated container logs available (pod may have 0 restarts) (logs_unavailable)."
+	for _, status := range []int{http.StatusBadRequest, http.StatusNotFound} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var logs bytes.Buffer
+			server := newService(t, func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "untrusted upstream detail", status)
+			}, &logs)
+			h := server.Handler()
+			text, failed, _ := result(t, call(h, tools.PodLogs, `{"namespace":"backops","pod":"worker","previous":true}`))
+			if !failed || text != message || !strings.Contains(logs.String(), `"error_code":"logs_unavailable"`) {
+				t.Fatal("expected the previous logs unavailable error and code")
+			}
+			text, failed, _ = result(t, call(h, tools.PodLogs, `{"namespace":"backops","pod":"worker","previous":false}`))
+			if !failed || text != "Unable to read upstream telemetry (upstream_http)." || strings.Contains(logs.String(), "untrusted upstream detail") {
+				t.Fatal("expected a generic error for a current logs request")
+			}
+		})
 	}
 }
 

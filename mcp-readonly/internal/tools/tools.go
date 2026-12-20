@@ -2,9 +2,11 @@ package tools
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
 
 	"github.com/zaawi/llm-router/mcp-readonly/internal/upstream"
@@ -102,7 +104,15 @@ func (s Set) Call(ctx context.Context, name string, raw json.RawMessage, logLimi
 		if present {
 			path += "?since=" + strconv.FormatInt(since, 10)
 		}
-		return fetch[watchdogAlerts](ctx, s.Client, path)
+		response, status, err := fetch[watchdogAlerts](ctx, s.Client, path)
+		const maxAlerts = 20
+		if len(response.Alerts) > maxAlerts {
+			slices.SortStableFunc(response.Alerts, func(a, b watchdogEvent) int {
+				return cmp.Compare(a.Timestamp, b.Timestamp)
+			})
+			response.Alerts = response.Alerts[len(response.Alerts)-maxAlerts:]
+		}
+		return response, status, err
 	case Cudy:
 		days, present, err := integerArgument(raw, "days")
 		if err != nil {

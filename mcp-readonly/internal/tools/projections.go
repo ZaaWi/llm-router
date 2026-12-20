@@ -68,20 +68,24 @@ type alarmStatus struct {
 
 type watchdogAlerts struct {
 	SampledAt int64 `json:"sampled_at"`
-	Alerts    []struct {
-		alarmStatus
-		Domain    string `json:"domain"`
-		Category  string `json:"category"`
-		Message   string `json:"message"`
-		Timestamp int64  `json:"timestamp"`
-	} `json:"alerts"`
-	Checks []struct {
-		RuleID    string `json:"rule_id"`
-		Name      string `json:"name"`
-		Status    string `json:"status"`
-		Severity  string `json:"severity"`
-		UpdatedAt int64  `json:"updated_at"`
+	Checks    []struct {
+		RuleID       string `json:"rule_id"`
+		Name         string `json:"name"`
+		Status       string `json:"status"`
+		Severity     string `json:"severity"`
+		UpdatedAt    int64  `json:"updated_at"`
+		DisplayValue string `json:"display_value,omitempty"`
+		Message      string `json:"message,omitempty"`
 	} `json:"checks"`
+	Alerts []watchdogEvent `json:"alerts"`
+}
+
+type watchdogEvent struct {
+	alarmStatus
+	Domain    string `json:"domain"`
+	Category  string `json:"category"`
+	Message   string `json:"message"`
+	Timestamp int64  `json:"timestamp"`
 }
 
 type signal struct {
@@ -168,6 +172,7 @@ type clusterOverview struct {
 		Name       string   `json:"name"`
 		Phase      string   `json:"phase"`
 		Containers []string `json:"containers"`
+		Restarts   int      `json:"restarts"`
 	} `json:"pods"`
 	Services []struct {
 		Namespace string `json:"namespace"`

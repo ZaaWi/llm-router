@@ -92,7 +92,7 @@ func (r Redactor) walk(v any) (any, int) {
 
 // Output redacts before truncation and reserves space for the MCP result
 // envelope, including JSON escaping of the text content.
-func (r Redactor) Output(value any) (string, int, bool, error) {
+func (r Redactor) Output(value any, firstField ...string) (string, int, bool, error) {
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return "", 0, false, err
@@ -104,7 +104,10 @@ func (r Redactor) Output(value any) (string, int, bool, error) {
 		return "", 0, false, err
 	}
 	doc, count := r.walk(doc)
-	raw, err = json.Marshal(doc)
+	raw, err = marshalOutput(doc, firstField)
+	if err != nil {
+		return "", count, false, err
+	}
 	if err != nil {
 		return "", 0, false, err
 	}
@@ -129,4 +132,25 @@ func (r Redactor) Output(value any) (string, int, bool, error) {
 		lo--
 	}
 	return full[:lo] + suffix, count, true, nil
+}
+
+// Encode the priority field before the other fields so truncation reaches it first.
+func marshalOutput(doc any, firstField []string) ([]byte, error) {
+	if obj, ok := doc.(map[string]any); ok && len(firstField) == 1 && len(obj) > 1 {
+		key := firstField[0]
+		if value, exists := obj[key]; exists {
+			first, err := json.Marshal(map[string]any{key: value})
+			if err != nil {
+				return nil, err
+			}
+			delete(obj, key)
+			rest, err := json.Marshal(obj)
+			if err != nil {
+				return nil, err
+			}
+			first[len(first)-1] = ','
+			return append(first, rest[1:]...), nil
+		}
+	}
+	return json.Marshal(doc)
 }
