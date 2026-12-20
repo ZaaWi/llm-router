@@ -130,7 +130,7 @@ func Render(models []db.Model, free []string, profiles ...db.MCPProfile) (obj, o
 			list = append(list, obj{"model_name": name, "litellm_params": p})
 		}
 	}
-	router := obj{"num_retries": 2, "routing_strategy": "simple-shuffle"}
+	router := obj{"num_retries": 0, "routing_strategy": "simple-shuffle"}
 	if len(fallbacks) > 0 {
 		router["fallbacks"] = fallbacks
 	}

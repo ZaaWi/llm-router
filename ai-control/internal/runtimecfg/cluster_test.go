@@ -10,7 +10,7 @@ import (
 func TestRender(t *testing.T) {
 	m := db.Model{Alias: "route", Enabled: true, Provider: "openrouter", Runtime: "litellm", Upstream: "vendor/name"}
 	l, _ := Render([]db.Model{m}, nil)
-	if router := l["router_settings"].(obj); router["num_retries"] != 2 || router["routing_strategy"] != "simple-shuffle" {
+	if router := l["router_settings"].(obj); router["num_retries"] != 0 || router["routing_strategy"] != "simple-shuffle" {
 		t.Fatalf("unexpected router settings: %v", router)
 	}
 	if _, ok := l["router_settings"].(obj)["fallbacks"]; ok {

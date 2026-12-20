@@ -72,6 +72,8 @@ spec:
               value: http://mcp-readonly.llm-router.svc.cluster.local:8080/mcp
             - name: OPENCODE_FREE_MODELS
               value: "big-pickle"
+            - name: OPENCODE_STALL_TIMEOUT
+              value: "180s"
 ---
 apiVersion: v1
 kind: Service
