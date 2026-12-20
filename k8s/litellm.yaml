@@ -44,6 +44,16 @@ spec:
                 secretKeyRef:
                   name: litellm-keys
                   key: LITELLM_MASTER_KEY
+            - name: UI_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: litellm-keys
+                  key: UI_USERNAME
+            - name: UI_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: litellm-keys
+                  key: UI_PASSWORD
             - name: LITELLM_SALT_KEY
               valueFrom:
                 secretKeyRef:
