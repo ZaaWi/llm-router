@@ -48,9 +48,9 @@ func (e HTTPResponseError) Unwrap() error {
 	return e.Status
 }
 
-type Auth struct{ Bearer, User, Password string }
+type Auth struct{ Bearer, User, Password, GoogleAPIKey string }
 
-// Never propagate provider bodies, URLs, or header parsing errors.
+// Upstream errors expose only the status and a sanitized message.
 func (a Auth) Do(ctx context.Context, method, url string, in, out any) error {
 	var body bytes.Buffer
 	if in != nil {
@@ -93,7 +93,7 @@ func (a Auth) Do(ctx context.Context, method, url string, in, out any) error {
 }
 
 func (a Auth) Redact(text string) string {
-	for _, key := range []string{a.Password, a.Bearer} {
+	for _, key := range []string{a.GoogleAPIKey, a.Password, a.Bearer} {
 		if key != "" {
 			text = strings.ReplaceAll(text, key, "[redacted]")
 		}
@@ -102,6 +102,9 @@ func (a Auth) Redact(text string) string {
 }
 
 func (a Auth) authorize(req *http.Request) {
+	if a.GoogleAPIKey != "" {
+		req.Header.Set("x-goog-api-key", a.GoogleAPIKey)
+	}
 	if a.User != "" {
 		req.SetBasicAuth(a.User, a.Password)
 	} else if a.Bearer != "" {

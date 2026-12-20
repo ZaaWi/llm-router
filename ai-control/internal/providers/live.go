@@ -17,7 +17,7 @@ import (
 
 const router = "https://openrouter.ai/api/v1"
 const nim = "https://integrate.api.nvidia.com/v1/models"
-const gemini = "https://generativelanguage.googleapis.com/v1beta/openai/models"
+const gemini = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000"
 
 var Env = map[string]string{"openrouter": "OPENROUTER_API_KEY", "nvidia": "NVIDIA_NIM_API_KEY", "gemini": "GEMINI_API_KEY"}
 
@@ -105,6 +105,32 @@ type Item struct {
 	Runnable bool   `json:"runnable"`
 }
 
+func discoverGemini(ctx context.Context, url, key string, add func(string, int, bool)) error {
+	if key == "" {
+		return errors.New("provider key missing")
+	}
+	var r struct {
+		Models []struct {
+			Name                       string   `json:"name"`
+			DisplayName                string   `json:"displayName"`
+			InputTokenLimit            int      `json:"inputTokenLimit"`
+			SupportedGenerationMethods []string `json:"supportedGenerationMethods"`
+		} `json:"models"`
+	}
+	if err := (transport.Auth{GoogleAPIKey: key}).Do(ctx, "GET", url, nil, &r); err != nil {
+		return err
+	}
+	if len(r.Models) == 0 {
+		return errors.New("empty model catalog")
+	}
+	for _, m := range r.Models {
+		if slices.Contains(m.SupportedGenerationMethods, "generateContent") {
+			add(strings.TrimPrefix(m.Name, "models/"), m.InputTokenLimit, false)
+		}
+	}
+	return nil
+}
+
 func (c Client) Models(ctx context.Context, id, filter string) ([]Item, error) {
 	list := []Item{}
 	add := func(m string, n int, free bool) {
@@ -113,7 +139,11 @@ func (c Client) Models(ctx context.Context, id, filter string) ([]Item, error) {
 		}
 	}
 	switch id {
-	case "openrouter", "nvidia", "gemini":
+	case "gemini":
+		if e := discoverGemini(ctx, gemini, c.auth(id).Bearer, add); e != nil {
+			return nil, e
+		}
+	case "openrouter", "nvidia":
 		var r struct {
 			Data []struct {
 				ID      string
@@ -122,11 +152,8 @@ func (c Client) Models(ctx context.Context, id, filter string) ([]Item, error) {
 			}
 		}
 		url := router + "/models"
-		switch id {
-		case "nvidia":
+		if id == "nvidia" {
 			url = nim
-		case "gemini":
-			url = gemini
 		}
 		auth := c.auth(id)
 		if id != "openrouter" && auth.Bearer == "" {
@@ -139,9 +166,6 @@ func (c Client) Models(ctx context.Context, id, filter string) ([]Item, error) {
 			return nil, errors.New("empty model catalog")
 		}
 		for _, m := range r.Data {
-			if id == "gemini" {
-				m.ID = strings.TrimPrefix(m.ID, "models/")
-			}
 			p, a := strconv.ParseFloat(m.Pricing.Prompt, 64)
 			q, b := strconv.ParseFloat(m.Pricing.Completion, 64)
 			add(m.ID, m.Context, a == nil && b == nil && p == 0 && q == 0)

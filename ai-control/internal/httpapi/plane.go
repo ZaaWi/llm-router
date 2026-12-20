@@ -8,6 +8,7 @@ import (
 	"github.com/zaawi/llm-router/ai-control/internal/scheduler"
 	"github.com/zaawi/llm-router/ai-control/internal/sources"
 	"github.com/zaawi/llm-router/ai-control/internal/transport"
+	"log"
 	"net/http"
 	"slices"
 	"strings"
@@ -19,13 +20,38 @@ func failure(w http.ResponseWriter, code int, msg string) {
 	reply(w, code, map[string]string{"error": msg}, nil)
 }
 func upstream(w http.ResponseWriter, err error) {
+	var response transport.HTTPResponseError
+	if errors.As(err, &response) {
+		response.Detail = db.Clean(response.Detail)
+		log.Printf("upstream HTTP status=%d detail=%q", response.Status, response.Detail)
+		failure(w, http.StatusBadGateway, response.Error())
+		return
+	}
 	var status transport.HTTPError
 	if errors.As(err, &status) {
+		log.Printf("upstream HTTP status=%d", status)
 		failure(w, 502, status.Error())
 		return
 	}
 	failure(w, 502, err.Error())
 }
+
+func decodeModel(w http.ResponseWriter, r *http.Request, m *db.Model) bool {
+	if !decode(w, r, m) {
+		return false
+	}
+	m.Alias = strings.TrimSpace(m.Alias)
+	if m.Fallback != nil && strings.TrimSpace(*m.Fallback) == "" {
+		m.Fallback = nil
+	}
+	return true
+}
+
+func rejectModel(w http.ResponseWriter, reason string) {
+	log.Printf("model alias rejected: %s", reason)
+	failure(w, http.StatusBadRequest, reason)
+}
+
 func plane(mux *http.ServeMux, s *scheduler.Scheduler, zenCatalogURL string) {
 	var changes sync.Mutex
 	profileRoutes(mux, s, &changes)
@@ -195,9 +221,28 @@ func plane(mux *http.ServeMux, s *scheduler.Scheduler, zenCatalogURL string) {
 	})
 	models := func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
+		alias := r.PathValue("alias")
+		m := db.Model{Alias: alias, Enabled: true, Timeout: 60}
 		if r.Method != "GET" {
 			changes.Lock()
 			defer changes.Unlock()
+			write := r.Method != "DELETE"
+			if write && !decodeModel(w, r, &m) {
+				rejectModel(w, "Invalid model JSON or field type.")
+				return
+			}
+			if write && alias != "" && alias != m.Alias {
+				rejectModel(w, "Alias must match the alias in the URL.")
+				return
+			}
+			name := m.Alias
+			if m.Runtime == "opencode" || !write {
+				name = strings.TrimPrefix(name, "opencode/")
+			}
+			if !scheduler.Event.MatchString(name) || write && !scheduler.ModelAliasOK(m.Alias) {
+				rejectModel(w, "Invalid alias format.")
+				return
+			}
 		}
 		rows, e := s.Store.Models(ctx)
 		if e != nil {
@@ -229,15 +274,11 @@ func plane(mux *http.ServeMux, s *scheduler.Scheduler, zenCatalogURL string) {
 			reply(w, 200, map[string]any{"aliases": aliases, "native_free": free, "models": rows}, nil)
 			return
 		}
-		alias := r.PathValue("alias")
-		m := db.Model{Alias: alias, Enabled: true, Timeout: 60}
-		if r.Method != "DELETE" && (!decode(w, r, &m) || alias != "" && alias != m.Alias || !scheduler.ModelOK(m, rows)) {
-			failure(w, 400, "invalid model, data class or fallback")
-			return
-		}
-		if !scheduler.Event.MatchString(m.Alias) && !(strings.HasPrefix(m.Alias, "opencode/") && scheduler.Event.MatchString(strings.TrimPrefix(m.Alias, "opencode/")) && (m.Runtime == "opencode" || r.Method == "DELETE")) {
-			failure(w, 400, "invalid alias")
-			return
+		if r.Method != "DELETE" {
+			if reason := scheduler.ModelRejection(m, rows); reason != "" {
+				rejectModel(w, reason)
+				return
+			}
 		}
 		if r.Method != "DELETE" && m.Enabled && m.Runtime == "opencode" {
 			if !slices.Contains(free, m.Upstream) {

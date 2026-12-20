@@ -5,6 +5,7 @@ import (
 	"github.com/zaawi/llm-router/ai-control/internal/transport"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -19,6 +20,33 @@ func TestGeminiMissingKey(t *testing.T) {
 		if _, err := c.Models(t.Context(), "gemini", ""); err == nil || err.Error() != "provider key missing" {
 			t.Fatal("Gemini model listing must require a configured key")
 		}
+	}
+}
+
+func TestGeminiNativeDiscovery(t *testing.T) {
+	const key = "test-google-key"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1beta/models" || r.URL.Query().Get("pageSize") != "1000" {
+			t.Error("unexpected Gemini discovery request")
+		}
+		if r.Header.Get("x-goog-api-key") != key || r.Header.Get("Authorization") != "" {
+			t.Error("expected Gemini header authentication")
+		}
+		w.Write([]byte(`{"models":[
+			{"name":"models/gemini-4-hydrogen","displayName":"Gemini 4 Hydrogen","inputTokenLimit":1048576,"supportedGenerationMethods":["countTokens","generateContent"]},
+			{"name":"models/gemini-embedding","inputTokenLimit":2048,"supportedGenerationMethods":["embedContent"]}
+		]}`))
+	}))
+	defer srv.Close()
+
+	var list []Item
+	path := strings.TrimPrefix(gemini, "https://generativelanguage.googleapis.com")
+	err := discoverGemini(t.Context(), srv.URL+path, key, func(id string, size int, free bool) {
+		list = append(list, Item{ID: id, Context: size, Free: free, Runnable: true})
+	})
+	want := Item{ID: "gemini-4-hydrogen", Context: 1048576, Runnable: true}
+	if err != nil || len(list) != 1 || list[0] != want {
+		t.Fatalf("unexpected Gemini catalog: %+v, err=%v", list, err)
 	}
 }
 

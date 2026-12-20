@@ -6,9 +6,43 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/zaawi/llm-router/ai-control/internal/db"
 	"github.com/zaawi/llm-router/ai-control/internal/opencode"
 	"github.com/zaawi/llm-router/ai-control/internal/scheduler"
+	"github.com/zaawi/llm-router/ai-control/internal/transport"
 )
+
+func TestDecodeModelNormalizesAliasAndFallback(t *testing.T) {
+	for _, fallback := range []string{`""`, `"  \t "`, `null`, `"backup"`} {
+		body := `{"alias":"  gemini-main\t","fallback_alias":` + fallback + `}`
+		r := httptest.NewRequest(http.MethodPost, "/v1/models", strings.NewReader(body))
+		var m db.Model
+		if !decodeModel(httptest.NewRecorder(), r, &m) || m.Alias != "gemini-main" {
+			t.Fatal("expected a trimmed alias")
+		}
+		if fallback == `"backup"` {
+			if m.Fallback == nil || *m.Fallback != "backup" {
+				t.Fatal("expected the selected fallback to be preserved")
+			}
+		} else if m.Fallback != nil {
+			t.Fatal("expected no fallback")
+		}
+	}
+}
+
+func TestUpstreamPreservesRedactedDetail(t *testing.T) {
+	w := httptest.NewRecorder()
+	upstream(w, transport.HTTPResponseError{
+		Status: http.StatusForbidden,
+		Detail: "Credential [redacted] was rejected.",
+		Body:   []byte("private response body"),
+	})
+	if w.Code != http.StatusBadGateway ||
+		!strings.Contains(w.Body.String(), "Credential [redacted] was rejected.") ||
+		strings.Contains(w.Body.String(), "private response body") {
+		t.Fatal("expected a 502 with the upstream status and sanitized detail")
+	}
+}
 
 func TestAuthAndValidation(t *testing.T) {
 	token := strings.Repeat("x", 32)

@@ -203,41 +203,59 @@ func (s *Scheduler) execute(ctx context.Context, runID int64, t db.Task) (string
 	return out, m.Alias, v, nil
 }
 func ModelOK(m db.Model, all []db.Model) bool {
-	if !db.ValidID(m.Alias) || strings.HasSuffix(m.Alias, "--direct") || !db.ValidID(m.Upstream) || m.Timeout < 1 || m.Timeout > 900 || m.Budget < 0 {
-		return false
+	return ModelRejection(m, all) == ""
+}
+
+func ModelAliasOK(alias string) bool {
+	return db.ValidID(alias) && !strings.HasSuffix(alias, "--direct")
+}
+
+// ModelRejection returns a fixed message containing no request values.
+func ModelRejection(m db.Model, all []db.Model) string {
+	if !ModelAliasOK(m.Alias) {
+		return "Invalid alias format."
+	}
+	if !db.ValidID(m.Upstream) {
+		return "Invalid upstream model ID."
+	}
+	if m.Timeout < 1 || m.Timeout > 900 {
+		return "Timeout must be between 1 and 900 seconds."
+	}
+	if m.Budget < 0 {
+		return "Daily budget must be zero or greater."
 	}
 	if m.Class != "A" && m.Class != "B" && m.Class != "C" {
-		return false
+		return "Data class must be A, B, or C."
 	}
 	if m.Class == "A" && m.Runtime != "ollama" {
-		return false
+		return "Data Class A requires the Ollama runtime."
 	}
 	switch m.Runtime {
 	case "ollama":
 		if m.Provider != "ollama" || strings.Contains(strings.ToLower(m.Upstream), ":cloud") || strings.HasSuffix(strings.ToLower(m.Upstream), "-cloud") {
-			return false
+			return "Ollama requires a local Ollama model."
 		}
 	case "litellm":
 		if m.Provider != "openrouter" && m.Provider != "nvidia" && m.Provider != "gemini" {
-			return false
+			return "LiteLLM requires the OpenRouter, NVIDIA, or Gemini provider."
 		}
 	case "opencode":
 		if m.Provider != "opencode" || !(strings.HasSuffix(m.Upstream, "-free") || m.Upstream == "big-pickle") {
-			return false
+			return "OpenCode requires a free model from the OpenCode provider."
 		}
 	default:
-		return false
+		return "Invalid model runtime."
 	}
 	if m.Fallback != nil {
 		f := Lookup(all, *m.Fallback)
 		if f.Alias == m.Alias || !f.Enabled || f.Fallback != nil || f.Class > m.Class || m.Runtime != "opencode" && f.Runtime == "opencode" {
-			return false
+			return "Fallback must be a different enabled alias without a fallback and compatible with the data class and runtime."
 		}
 	}
 	for _, other := range all {
 		if other.Fallback != nil && *other.Fallback == m.Alias && (!m.Enabled || m.Fallback != nil || m.Class > other.Class || m.Runtime == "opencode" && other.Runtime != "opencode") {
-			return false
+			return "This change is incompatible with an alias that uses this model as its fallback."
 		}
 	}
-	return true
+	return ""
 }
