@@ -24,7 +24,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: mcp-readonly
-          image: ghcr.io/zaawi/llm-router-mcp-readonly:f10e1c1b9af9e9617ca7e92f253b002852c0cc71
+          image: ghcr.io/zaawi/llm-router-mcp-readonly:e2a47d96eb57f46168612edc8f446fc49eac21f0
           imagePullPolicy: Always
           securityContext:
             allowPrivilegeEscalation: false
