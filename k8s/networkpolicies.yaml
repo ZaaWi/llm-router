@@ -188,6 +188,10 @@ spec:
     - from:
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: backops}
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: dataops}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: dataops}
       ports:
         - {port: 8080, protocol: TCP}
   egress:
